@@ -1,0 +1,27 @@
+{
+  "name": "voice-reader",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Expressive AI voice reader for serialized web fiction (RoyalRoad, NovelPhoenix). Modular reader engine + Node service + web player.",
+  "workspaces": [
+    "packages/*",
+    "server"
+  ],
+  "scripts": {
+    "build": "npm run build -w @voice-reader/core && npm run build -w voice-reader-server",
+    "build:core": "npm run build -w @voice-reader/core",
+    "test": "npm run build && npm run test -w @voice-reader/core && npm run test -w voice-reader-server",
+    "test:core": "npm run build:core && npm run test -w @voice-reader/core",
+    "test:server": "npm run build -w voice-reader-server && npm run test -w voice-reader-server",
+    "start": "npm run start -w voice-reader-server",
+    "clean": "node -e \"const fs=require('fs');for(const d of ['packages/reader-core/dist','packages/reader-core/dist-test','server/dist'])fs.rmSync(d,{recursive:true,force:true})\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.6.0"
+  }
+}

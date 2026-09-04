@@ -1,0 +1,24 @@
+{
+  "name": "@voice-reader/core",
+  "version": "0.1.0",
+  "description": "Platform-agnostic expressive TTS reading engine for serialized web fiction. Fetch -> parse -> annotate -> SSML -> TTS -> progression. Embeddable in any UI (web, React Native, desktop).",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+    "test": "node --test \"dist-test/*.test.js\""
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

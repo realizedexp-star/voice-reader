@@ -1,0 +1,62 @@
+# Voice Reader
+
+Voice Reader turns permitted Royal Road and Novel Phoenix chapters into expressive speech. The reader engine is UI-independent and can be embedded in another host app later.
+
+## Run locally
+
+From this directory:
+
+```bash
+npm install
+npm run build
+npm start
+```
+
+Open `http://127.0.0.1:8787`. Browser speech and the offline mock voice work without cloud credentials.
+
+## Deploy to Render
+
+This repository includes `render.yaml` for a one-service Render Blueprint. To deploy:
+
+1. Push this `voice-reader` project to a GitHub/GitLab repository you control.
+2. In Render, choose **New → Blueprint**, connect the repository, and select `render.yaml`.
+3. Create the service. Render will build with `npm ci && npm run build`, start with `npm start`, and check `/api/health`.
+4. In the service's **Environment** page, add your own provider credentials. Render keeps `sync: false` values private; never commit keys or paste them into source code.
+5. Open the generated `https://...onrender.com` URL, open **Settings**, and use **Preview** and **Test** for every provider you configured.
+
+The free Render plan is suitable for trying the app, but its filesystem is ephemeral: server-side accounts, server cache, and server positions can be lost on a restart or deploy. The app's browser-local chapter/audio cache and local position still work on the phone. For durable server data, use a paid Render persistent disk mounted at `/var/data` and set `VOICE_READER_DATA=/var/data`, or migrate account/cache storage to a managed database before relying on cross-device sync. Persistent disks are not available on Render's free web services.
+
+Render supplies `PORT` automatically; the server listens on it and binds to `0.0.0.0`. No custom domain is needed—the generated Render URL already uses HTTPS. A custom domain can be added later.
+
+### Provider verification
+
+`GET /api/voices` reports whether each provider is local, configured, or missing credentials. Settings' **Preview** plays generated audio, while **Test** makes a short live request and reports response time and byte count without exposing credentials.
+
+- **Browser voice**: free, on-device fallback; no server key.
+- **Mock tone**: deterministic offline WAV used for development/testing; not a natural AI voice.
+- **Azure**: set `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`.
+- **Google Cloud TTS**: set `GOOGLE_TTS_KEY` with the Text-to-Speech API enabled.
+- **ElevenLabs**: set `ELEVENLABS_API_KEY`; voice settings are applied server-side.
+- **PlayHT**: set `PLAYHT_API_KEY` and `PLAYHT_USER_ID`. The integration uses PlayHT's documented `/api/v2/tts/stream` endpoint and current prebuilt voice manifest IDs; set `PLAYHT_VOICE_ENGINE` only to an engine enabled for your account.
+
+Cloud credentials are provider-specific and cannot be safely invented or supplied by the app. If a provider test fails, its Settings error includes the provider response category; use the provider dashboard to confirm quota, API access, region, and voice permissions.
+
+
+## Optional TTS credentials
+
+Copy `.env.example` to `.env` and fill in credentials from provider accounts you control. The server loads `.env` and `.env.local` automatically from this project directory, plus `server/.env` when started from `server/`. Real values stay server-side and must never be committed or pasted into chat.
+
+- Azure: `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`
+- Google Cloud TTS: `GOOGLE_TTS_KEY`
+- ElevenLabs: `ELEVENLABS_API_KEY`
+- PlayHT: `PLAYHT_API_KEY` and `PLAYHT_USER_ID`
+
+Restart the server after changing credentials, then open Settings to confirm a provider shows `credentials set · test`. The app never invents or retrieves third-party keys, and cloud providers remain optional.
+
+
+- Only public content, or content the user's own session cookie is already entitled to view, is fetched.
+- Robots.txt, request throttling, and chapter caching are enabled.
+- Paywalls, login requirements, missing chapters, blocked requests, and empty content are surfaced as structured errors.
+- Site cookies are user-supplied, stored locally/server-side for that user, and are not logged or shared.
+- Browser speech provides a no-key accessibility fallback; the offline mock voice is available for testing and voice previews.
+- Chapter text is annotated for sentence type, dialogue, emphasis, emotion heuristics, SSML prosody, and punctuation-aware pauses.

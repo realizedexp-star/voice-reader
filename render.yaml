@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: voice-reader
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: VOICE_READER_HOST
+        value: 0.0.0.0
+      # Free Render filesystems are ephemeral. Use /var/data only after
+      # attaching a paid persistent disk in the Render dashboard.
+      - key: VOICE_READER_DATA
+        value: ./data
+      - key: AZURE_SPEECH_KEY
+        sync: false
+      - key: AZURE_SPEECH_REGION
+        sync: false
+      - key: GOOGLE_TTS_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: PLAYHT_API_KEY
+        sync: false
+      - key: PLAYHT_USER_ID
+        sync: false
+      - key: PLAYHT_VOICE_ENGINE
+        value: Play3.0

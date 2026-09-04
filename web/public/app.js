@@ -1,0 +1,2046 @@
+'use strict';
+
+/* ==========================================================================
+   Voice Reader web player — vanilla JS, zero deps.
+   Views: auth -> home (story + chapter picker) -> reader (expressive playback)
+   Playback: Web Speech API (free, on-device) or server-side TTS providers.
+   ========================================================================== */
+
+// ---------------------------------------------------------------------------
+// Tiny DOM helpers
+// ---------------------------------------------------------------------------
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const el = (html) => {
+  const t = document.createElement('template');
+  t.innerHTML = html.trim();
+  return t.content.firstElementChild;
+};
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+const state = {
+  token: localStorage.getItem('vr_token') || null,
+  user: null,
+  settings: null,          // ReaderSettings (merged)
+  providers: [],           // from GET /api/voices
+  browserVoices: [],
+  story: null,             // StoryInfo
+  storyUrl: null,
+  chapter: null,           // annotated chapter
+  chapterUrl: null,
+  positions: {},           // storyKey -> SavedPosition
+  view: 'boot',
+  errors: [],              // error log
+  // playback
+  playing: false,
+  paused: false,
+  currentIndex: 0,
+  speed: 1,
+  stopped: true,
+  speakToken: 0,
+  serverAudio: null,
+  serverAudioUrl: null,
+  previewAudio: null,
+  playbackWatchdog: null,
+  resumeOffsetMs: 0,
+  resumeOffsetIndex: null,
+  audioOffsetMs: 0,
+  browserOffsetMs: 0,
+  browserBoundaryIndex: 0,
+  pendingSpeech: false,
+  pendingAdvance: false,
+  mediaSessionReady: false,
+};
+
+const SAMPLE_TEXT =
+  'The cold wind carried a whisper through the pines. Was someone calling her name?';
+
+const DEFAULT_SETTINGS = {
+  ttsProviderId: 'browser-speech',
+  voice: { id: 'default', name: 'Default', languageCode: 'en-US' },
+  baseRate: 1,
+  expressiveness: 0.7,
+  dialogueShift: 2,
+  dialogueVoicing: true,
+  emphasisOn: true,
+  autoNext: true,
+  interChapterPauseMs: 1200,
+  announceNextChapter: true,
+  filters: { includeAuthorNotes: false, includeComments: false },
+  siteCookies: {},
+};
+
+// ---------------------------------------------------------------------------
+// API client + error system
+// ---------------------------------------------------------------------------
+
+class ApiError extends Error {
+  constructor(status, code, message, retryable = false) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+const LOCAL_DB_NAME = 'voice-reader-cache-v1';
+const LOCAL_DB_VERSION = 1;
+const CHAPTER_CACHE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
+let localDbPromise = null;
+
+function openLocalDb() {
+  if (!('indexedDB' in window)) return Promise.resolve(null);
+  if (localDbPromise) return localDbPromise;
+  localDbPromise = new Promise((resolve) => {
+    try {
+      const request = indexedDB.open(LOCAL_DB_NAME, LOCAL_DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains('chapters')) db.createObjectStore('chapters', { keyPath: 'key' });
+        if (!db.objectStoreNames.contains('audio')) db.createObjectStore('audio', { keyPath: 'key' });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => resolve(null);
+      request.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  return localDbPromise;
+}
+
+function localFingerprint(value) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+async function localCacheGet(storeName, key, maxAgeMs = 0) {
+  const db = await openLocalDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readonly');
+      const request = tx.objectStore(storeName).get(key);
+      request.onsuccess = () => {
+        const entry = request.result;
+        if (!entry) return resolve(null);
+        if (maxAgeMs > 0 && Date.now() - entry.createdAt > maxAgeMs) {
+          void localCacheDelete(storeName, key);
+          return resolve(null);
+        }
+        resolve(entry.value);
+      };
+      request.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function localCacheDelete(storeName, key) {
+  const db = await openLocalDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(storeName, 'readwrite');
+    tx.objectStore(storeName).delete(key);
+  } catch { /* private browsing or quota errors are non-fatal */ }
+}
+
+async function localCachePut(storeName, key, value, maxEntries) {
+  const db = await openLocalDb();
+  if (!db) return;
+  try {
+    await new Promise((resolve) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).put({ key, value, createdAt: Date.now(), lastUsedAt: Date.now() });
+      tx.oncomplete = resolve;
+      tx.onerror = resolve;
+      tx.onabort = resolve;
+    });
+    const entries = await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const req = tx.objectStore(storeName).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
+      } catch { resolve([]); }
+    });
+    if (entries.length <= maxEntries) return;
+    entries.sort((a, b) => (a.lastUsedAt || a.createdAt) - (b.lastUsedAt || b.createdAt));
+    const trim = entries.slice(0, entries.length - maxEntries);
+    const tx = db.transaction(storeName, 'readwrite');
+    for (const entry of trim) tx.objectStore(storeName).delete(entry.key);
+  } catch { /* storage limits must never stop reading */ }
+}
+
+async function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
+  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+  let res;
+  try {
+    res = await fetch(path, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+  } catch (err) {
+    throw new ApiError(0, 'network', `Could not reach the server (${err.message || 'network error'}).`, true);
+  }
+  const ct = res.headers.get('content-type') || '';
+  const data = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+  if (!res.ok) {
+    const e = data?.error || {};
+    throw new ApiError(res.status, e.code || 'http_' + res.status, e.message || `Request failed (${res.status}).`, !!e.retryable);
+  }
+  return data;
+}
+
+function chapterCacheKey(url) {
+  return localFingerprint([
+    'chapter',
+    url,
+    state.settings?.filters?.includeAuthorNotes,
+    state.settings?.filters?.includeComments,
+    state.settings?.baseRate,
+    state.settings?.expressiveness,
+    state.settings?.dialogueShift,
+    state.settings?.dialogueVoicing,
+    state.settings?.emphasisOn,
+  ]);
+}
+
+function audioCacheKey(sentence) {
+  return localFingerprint([
+    'audio',
+    state.chapter?.url,
+    state.chapter?.rawHtmlHash || state.chapter?.fetchedAt,
+    sentence.index,
+    sentence.text,
+    state.settings.ttsProviderId,
+    state.settings.voice?.id,
+    state.settings.baseRate,
+    state.settings.expressiveness,
+    state.settings.dialogueShift,
+    state.settings.dialogueVoicing,
+    state.settings.emphasisOn,
+    state.speed,
+  ]);
+}
+
+async function fetchChapterData(url) {
+  const cacheKey = chapterCacheKey(url);
+  let data = await localCacheGet('chapters', cacheKey, CHAPTER_CACHE_MAX_AGE);
+  if (data) {
+    announce(`Loaded ${chapterLabel(url)} from this device.`);
+    return data;
+  }
+  data = await api('/api/chapter', { method: 'POST', body: { url, settings: state.settings } });
+  void localCachePut('chapters', cacheKey, data, 30);
+  return data;
+}
+
+function formatTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '--:--';
+  const total = Math.floor(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = String(total % 60).padStart(2, '0');
+  return `${mins}:${secs}`;
+}
+
+function updateSeekUi(current = 0, duration = 0) {
+  const ratio = duration > 0 ? clamp(current / duration, 0, 1) : 0;
+  const value = String(Math.round(ratio * 1000));
+  const ariaValue = `${formatTime(current)} of ${formatTime(duration)}`;
+  ['#seekbar', '#mini-seekbar'].forEach((selector) => {
+    const bar = $(selector);
+    if (!bar) return;
+    bar.value = value;
+    bar.setAttribute('aria-valuetext', ariaValue);
+  });
+  ['#seek-current', '#mini-current'].forEach((selector) => {
+    const node = $(selector);
+    if (node) node.textContent = formatTime(current);
+  });
+  ['#seek-duration', '#mini-duration'].forEach((selector) => {
+    const node = $(selector);
+    if (node) node.textContent = formatTime(duration);
+  });
+}
+
+function updateMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    if ('MediaMetadata' in window && state.chapter) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: state.chapter.title || chapterLabel(state.chapter.url),
+        artist: state.chapter.author || 'Voice Reader',
+        album: state.chapter.storyTitle || 'Web fiction',
+      });
+    }
+    navigator.mediaSession.playbackState = state.playing && !state.paused ? 'playing' : 'paused';
+    const audio = state.serverAudio;
+    if (audio && Number.isFinite(audio.duration) && audio.duration > 0 && 'setPositionState' in navigator.mediaSession) {
+      navigator.mediaSession.setPositionState({
+        duration: audio.duration,
+        playbackRate: audio.playbackRate || 1,
+        position: clamp(audio.currentTime, 0, audio.duration),
+      });
+    }
+    state.mediaSessionReady = true;
+  } catch { /* Media Session is optional */ }
+}
+
+function setupMediaSession() {
+  if (!('mediaSession' in navigator) || state.mediaSessionReady) return;
+  const actions = {
+    play: () => state.paused ? resumePlayback() : startPlayback(state.currentIndex),
+    pause: () => pausePlayback(),
+    stop: () => stopPlayback(),
+    seekbackward: (details) => seekRelative(-(details.seekOffset || 10)),
+    seekforward: (details) => seekRelative(details.seekOffset || 10),
+    previoustrack: () => { stopPlayback(); goTo(state.currentIndex - 1); },
+    nexttrack: () => { stopPlayback(); goTo(state.currentIndex + 1); },
+    seekto: (details) => {
+      if (state.serverAudio && Number.isFinite(details.seekTime)) {
+        state.serverAudio.currentTime = details.seekTime;
+        state.audioOffsetMs = details.seekTime * 1000;
+        updateSeekUi(details.seekTime, state.serverAudio.duration);
+        savePositionDebounced();
+      } else if (Number.isFinite(details.seekTime)) {
+        seekPlayback(details.seekTime / Math.max(1, estimateChapterDuration()));
+      }
+    },
+  };
+  for (const [name, handler] of Object.entries(actions)) {
+    try { navigator.mediaSession.setActionHandler(name, handler); } catch { /* optional action */ }
+  }
+  state.mediaSessionReady = true;
+}
+
+function seekRelative(seconds) {
+  if (state.serverAudio && Number.isFinite(state.serverAudio.duration)) {
+    seekPlayback(clamp((state.serverAudio.currentTime + seconds) / state.serverAudio.duration, 0, 1));
+    return;
+  }
+  const step = seconds < 0 ? -1 : 1;
+  stopPlayback();
+  goTo(state.currentIndex + step);
+}
+
+function estimateChapterDuration() {
+  const sentences = state.chapter?.sentences || [];
+  return sentences.reduce((sum, sentence) => sum + estimateSpeakMs(sentence.text, state.settings.baseRate * state.speed) / 1000, 0);
+}
+
+function reportError(context, err) {
+  const entry = {
+    time: new Date(),
+    context,
+    message: err instanceof Error ? err.message : String(err),
+    code: err instanceof ApiError ? err.code : 'error',
+    retryable: err instanceof ApiError ? err.retryable : false,
+  };
+  state.errors.unshift(entry);
+  if (state.errors.length > 60) state.errors.length = 60;
+  renderErrorBadge();
+  // toast: the newest error, with a hint that the log holds everything
+  toast(entry.message, entry.code === 'error' && !entry.retryable ? 'err' : 'warn', `${context} · ${entry.code}`);
+}
+
+function announce(message) {
+  const node = $('#sr-status');
+  if (node) node.textContent = message;
+}
+
+function toast(message, kind = 'err', detail = '') {
+  announce(message);
+  const host = $('#toasts');
+  const t = el(`
+    <div class="toast ${kind}">
+      <span class="t-ico">${kind === 'ok' ? '✓' : kind === 'warn' ? '⚠' : '✕'}</span>
+      <div class="t-body">
+        <div class="t-msg">${esc(message)}</div>
+        ${detail ? `<div class="t-sub">${esc(detail)}</div>` : ''}
+      </div>
+      <button class="t-x" aria-label="Dismiss">✕</button>
+    </div>`);
+  const kill = () => t.remove();
+  $('.t-x', t).addEventListener('click', kill);
+  host.appendChild(t);
+  setTimeout(kill, 6500);
+}
+
+function toastOk(message) {
+  toast(message, 'ok');
+}
+
+// ---------------------------------------------------------------------------
+// Top bar + view router
+// ---------------------------------------------------------------------------
+
+function renderTopbar(extra = '') {
+  if (state.view !== 'reader') removeMiniPlayer();
+  const user = state.user;
+  const errCount = state.errors.length;
+  const chip = user
+    ? `<span class="user-chip"><span class="dot"></span>${esc(user.username)}</span>
+       <button class="btn btn-ghost btn-sm" id="btn-logout">Sign out</button>`
+    : `<span class="user-chip"><span class="dot" style="background:var(--blue-500);box-shadow:0 0 0 3px var(--blue-100)"></span>Guest</span>
+       <button class="btn btn-ghost btn-sm" id="btn-login">Log in / Register</button>`;
+  const app = $('#app');
+  const bar = el(`
+    <header class="topbar">
+      <a class="brand" href="#" id="brand-link"><span class="brand-mark">🎧</span><span>Voice<em>Reader</em></span></a>
+      <div class="topbar-spacer"></div>
+      <button class="icon-btn" id="btn-errors" title="Error log (${errCount})" style="position:relative">
+        ⚠<span id="err-badge" style="position:absolute;top:2px;right:2px;background:var(--danger);color:#fff;font-size:10px;font-weight:800;border-radius:999px;min-width:15px;height:15px;display:${errCount ? 'grid' : 'none'};place-items:center;padding:0 3px">${Math.min(errCount, 99)}</span>
+      </button>
+      <button class="icon-btn" id="btn-settings" title="Settings & voices">⚙</button>
+      ${chip}
+      ${extra}
+    </header>`);
+  app.replaceChildren(bar);
+  $('#brand-link').addEventListener('click', (e) => {
+    e.preventDefault();
+    if (state.view === 'reader') stopPlayback();
+    showHome();
+  });
+  $('#btn-settings').addEventListener('click', () => openSettings());
+  $('#btn-errors').addEventListener('click', () => openErrors());
+  const bLogout = $('#btn-logout');
+  if (bLogout) bLogout.addEventListener('click', () => logout());
+  const bLogin = $('#btn-login');
+  if (bLogin) bLogin.addEventListener('click', () => showAuth());
+}
+
+function renderErrorBadge() {
+  const badge = $('#err-badge');
+  if (!badge) return;
+  const n = state.errors.length;
+  badge.textContent = Math.min(n, 99);
+  badge.style.display = n ? 'grid' : 'none';
+}
+
+function render() {
+  if (state.view === 'auth') return renderAuth();
+  if (state.view === 'home') return renderHome();
+  if (state.view === 'reader') return renderReader();
+  renderTopbar();
+  $('#app').appendChild(el(`<div class="boot"><div class="boot-mark">🎧</div><p>Warming up…</p></div>`));
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+async function boot() {
+  // global error nets -> nothing is ever silently dropped
+  window.addEventListener('error', (e) => {
+    if (e.message) reportError('page', e.error || new Error(e.message));
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    reportError('async', e.reason instanceof Error ? e.reason : new Error(String(e.reason)));
+  });
+
+  setupMediaSession();
+  window.addEventListener('pagehide', () => { void savePositionNow(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') void savePositionNow();
+  });
+  await loadVoices();
+  loadBrowserVoices();
+
+  let tokenOk = false;
+  if (state.token) {
+    try {
+      const me = await api('/api/auth/me');
+      if (me.user) {
+        state.user = me.user;
+        tokenOk = true;
+        if (me.settings) {
+          state.settings = mergeSettings(me.settings);
+          persistSettings();
+        }
+        await loadSavedPositions();
+      } else {
+        state.token = null;
+        localStorage.removeItem('vr_token');
+        localStorage.removeItem('vr_user');
+      }
+    } catch (err) {
+      // server unreachable: keep local settings, continue as guest
+      reportError('auth check', err);
+      state.token = null;
+    }
+  }
+  if (!tokenOk) state.user = null;
+
+  state.settings = state.settings || mergeSettings(loadLocalSettings());
+  loadLocalPositions();
+  state.view = tokenOk || !state.token ? 'home' : 'home';
+  render();
+}
+
+// ---------------------------------------------------------------------------
+// Voices
+// ---------------------------------------------------------------------------
+
+async function loadVoices() {
+  try {
+    const data = await api('/api/voices');
+    state.providers = data.providers || [];
+  } catch (err) {
+    reportError('loading voices', err);
+    state.providers = [{ id: 'browser-speech', name: 'Browser voice', clientSide: true, available: true, needsCredentials: false, voices: [] }];
+  }
+}
+
+function loadBrowserVoices() {
+  if (!('speechSynthesis' in window)) return;
+  const refresh = () => {
+    const vs = speechSynthesis.getVoices();
+    if (vs.length) state.browserVoices = vs;
+  };
+  refresh();
+  speechSynthesis.addEventListener?.('voiceschanged', refresh);
+}
+
+function providerById(id) {
+  return state.providers.find((p) => p.id === id);
+}
+
+function voicesFor(provider) {
+  if (provider.id === 'browser-speech') {
+    return state.browserVoices.map((v) => ({
+      id: v.name,
+      name: `${v.name}${v.lang ? ` · ${v.lang}` : ''}`,
+      languageCode: v.lang || 'en-US',
+      providerId: 'browser-speech',
+    }));
+  }
+  return provider.voices || [];
+}
+
+// ---------------------------------------------------------------------------
+// Settings helpers
+// ---------------------------------------------------------------------------
+
+function mergeSettings(s) {
+  const base = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+  const src = s && typeof s === 'object' ? s : {};
+  const out = {
+    ...base,
+    ...src,
+    voice: { ...base.voice, ...(src.voice || {}) },
+    filters: { ...base.filters, ...(src.filters || {}) },
+    siteCookies: { ...((src.siteCookies || {})) },
+  };
+  return out;
+}
+
+function loadLocalSettings() {
+  try {
+    return JSON.parse(localStorage.getItem('vr_settings') || 'null');
+  } catch {
+    return null;
+  }
+}
+
+function persistSettings() {
+  localStorage.setItem('vr_settings', JSON.stringify(state.settings));
+}
+
+async function saveSettings() {
+  persistSettings();
+  if (state.user) {
+    try {
+      const data = await api('/api/settings', { method: 'PUT', body: { settings: state.settings } });
+      state.settings = mergeSettings(data.settings);
+      persistSettings();
+    } catch (err) {
+      reportError('saving settings', err);
+      throw err;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
+function renderAuth() {
+  renderTopbar();
+  const app = $('#app');
+  app.appendChild(el(`
+    <div class="auth-wrap">
+      <div class="auth-card card">
+        <div class="auth-brand">🎧</div>
+        <h1>Voice<em>Reader</em></h1>
+        <p class="tagline">Turn serialized web fiction into expressive audiobooks.</p>
+        <div class="tabs">
+          <button data-tab="login" class="active">Log in</button>
+          <button data-tab="register">Create account</button>
+        </div>
+        <div class="form-err" id="auth-err" hidden></div>
+        <form id="auth-form">
+          <div class="field">
+            <label for="auth-username">Username</label>
+            <input id="auth-username" type="text" autocomplete="username" placeholder="3–24 letters, numbers, _"
+                   minlength="3" maxlength="24" required />
+          </div>
+          <div class="field" id="pw-field">
+            <label for="auth-password">Password</label>
+            <input id="auth-password" type="password" autocomplete="current-password" minlength="6" required />
+          </div>
+          <button class="btn btn-primary" type="submit" id="auth-submit" style="width:100%;justify-content:center">Log in</button>
+        </form>
+        <div class="auth-guest"><button id="btn-guest">Continue as guest →</button></div>
+      </div>
+    </div>`));
+
+  let mode = 'login';
+  const tabs = $$('.tabs button', app);
+  const errBox = $('#auth-err', app);
+  const submitBtn = $('#auth-submit', app);
+  const pwField = $('#pw-field', app);
+
+  const setMode = (m) => {
+    mode = m;
+    tabs.forEach((t) => t.classList.toggle('active', t.dataset.tab === m));
+    $('#auth-password', app).autocomplete = m === 'register' ? 'new-password' : 'current-password';
+    submitBtn.textContent = m === 'register' ? 'Create account' : 'Log in';
+  };
+  tabs.forEach((t) => t.addEventListener('click', () => { setMode(t.dataset.tab); errBox.hidden = true; }));
+
+  $('#auth-form', app).addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const username = $('#auth-username', app).value.trim();
+    const password = $('#auth-password', app).value;
+    if (!username || !password) return;
+    errBox.hidden = true;
+    submitBtn.disabled = true;
+    try {
+      const data = await api(`/api/auth/${mode}`, { method: 'POST', body: { username, password } });
+      state.token = data.token;
+      state.user = data.user;
+      localStorage.setItem('vr_token', data.token);
+      localStorage.setItem('vr_user', JSON.stringify(data.user));
+      try {
+        const me = await api('/api/auth/me');
+        if (me.settings) state.settings = mergeSettings(me.settings);
+      } catch { /* keep local settings */ }
+      persistSettings();
+      toastOk(mode === 'register' ? `Welcome, ${username}! Account created.` : `Welcome back, ${username}!`);
+      showHome();
+    } catch (err) {
+      reportError(mode === 'register' ? 'register' : 'login', err);
+      errBox.textContent = err.message;
+      errBox.hidden = false;
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  $('#btn-guest', app).addEventListener('click', () => {
+    state.user = null;
+    state.token = null;
+    localStorage.removeItem('vr_token');
+    localStorage.removeItem('vr_user');
+    showHome();
+  });
+}
+
+async function logout() {
+  try {
+    if (state.token) await api('/api/auth/logout', { method: 'POST' });
+  } catch { /* ignore */ }
+  state.token = null;
+  state.user = null;
+  localStorage.removeItem('vr_token');
+  localStorage.removeItem('vr_user');
+  stopPlayback();
+  toastOk('Signed out. Your local settings are kept.');
+  showAuth();
+}
+
+function showAuth() {
+  state.view = 'auth';
+  render();
+  window.scrollTo(0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Home: story URL -> chapter picker
+// ---------------------------------------------------------------------------
+
+function showHome() {
+  stopPlayback();
+  state.view = 'home';
+  render();
+  window.scrollTo(0, 0);
+}
+
+function renderHome() {
+  renderTopbar();
+  const app = $('#app');
+  const story = state.story;
+  const page = el(`
+    <main class="page">
+      <section class="hero">
+        <h1>Turn web fiction into <em>expressive audiobooks</em></h1>
+        <p>Paste a Royal Road or Novel Phoenix link. Pick a chapter (or two), and listen — questions rise, dialogue shifts, whispers trail off.</p>
+      </section>
+      <div class="card url-card">
+        <div class="url-row">
+          <input id="url-input" type="text" spellcheck="false"
+                 placeholder="https://www.royalroad.com/fiction/…  or  https://novelphoenix.com/novel/…"
+                 value="${esc(state.storyUrl || '')}" />
+          <button class="btn btn-primary" id="btn-find">Find chapters</button>
+        </div>
+        <div class="samples">
+          <button class="sample-chip" data-url="https://www.royalroad.com/fiction/106438/magical-girl-mechanical-heart">Royal Road · Magical Girl Mechanical Heart</button>
+          <button class="sample-chip" data-url="https://novelphoenix.com/novel/absolute-regression">Novel Phoenix · Absolute Regression</button>
+        </div>
+        <div id="story-area"></div>
+      </div>
+    </main>`);
+
+  app.appendChild(page);
+
+  $('#btn-find', app).addEventListener('click', () => findStory($('#url-input', app).value.trim()));
+  $('#url-input', app).addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') findStory(e.target.value.trim());
+  });
+  $$('.sample-chip', app).forEach((c) =>
+    c.addEventListener('click', () => findStory(c.dataset.url))
+  );
+
+  if (story) renderStoryArea($('#story-area', app));
+}
+
+async function findStory(url) {
+  if (!url) {
+    reportError('story link', new ApiError(400, 'missing_url', 'Paste a Royal Road or Novel Phoenix link first.'));
+    return;
+  }
+  if (!/^https?:\/\//i.test(url)) {
+    reportError('story link', new ApiError(400, 'bad_url', 'That does not look like a link. Try https://www.royalroad.com/…'));
+    return;
+  }
+  state.storyUrl = url;
+  state.story = null;
+  state.pendingChapterUrl = null;
+  const area = $('#story-area');
+  if (!area) return;
+  area.innerHTML = `<div class="story-loading"><div class="spinner"></div><p>Finding chapters for that story…</p></div>`;
+  try {
+    const story = await api('/api/story?url=' + encodeURIComponent(url));
+    state.story = story;
+    // see if the pasted URL was itself a chapter — offer to jump straight in
+    state.pendingChapterUrl = isChapterLike(url) ? url : null;
+    renderStoryArea(area);
+    if (state.pendingChapterUrl) {
+      toastOk('That link is a chapter — I found its story too. Click any chapter to listen.');
+    }
+  } catch (err) {
+    reportError('loading story', err);
+    area.innerHTML = `<div class="empty-state">
+      <div class="big">🕸</div>
+      <p><strong>Couldn’t load that story.</strong></p>
+      <p class="muted">${esc(err.message)}</p>
+      <p class="hint">Only public, robots-allowed pages are fetched. Early-access chapters need your own session cookie in Settings → Site access.</p>
+    </div>`;
+  }
+}
+
+function isChapterLike(url) {
+  return /\/chapter\/\d+/.test(url) || /\/chapter-\d+/.test(url);
+}
+
+function storyKeyFor(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname.includes('royalroad')) {
+      const m = /\/fiction\/(\d+)/.exec(u.pathname);
+      return m ? `royalroad:fiction/${m[1]}` : `royalroad:${u.hostname}`;
+    }
+    if (u.hostname.includes('novelphoenix')) {
+      const m = /\/novel\/([^/]+)/.exec(u.pathname);
+      return m ? `novelphoenix:novel/${m[1]}` : `novelphoenix:${u.hostname}`;
+    }
+    return u.hostname;
+  } catch {
+    return url;
+  }
+}
+
+function chapterLabel(url) {
+  const m1 = /\/chapter\/(\d+)\/(\d+)-/.exec(url);
+  if (m1) return `Chapter ${m1[2]}`;
+  const m2 = /chapter-(\d+)/.exec(url);
+  if (m2) return `Chapter ${m2[1]}`;
+  return 'Next chapter';
+}
+
+function renderStoryArea(area) {
+  const story = state.story;
+  if (!story) return;
+  const key = storyKeyFor(story.url);
+  const resumed = state.positions[key];
+
+  const list = story.chapters
+    .map((c) => {
+      const isResumed = resumed && resumed.chapterUrl === c.url;
+      return `
+        <button class="chapter-item${isResumed ? ' resumed' : ''}" data-url="${esc(c.url)}" data-label="${esc(c.label)}">
+          <span class="num">${c.number != null ? c.number : '▶'}</span>
+          <span class="ttl">
+            <span class="line1">${esc(c.title || c.label)}</span>
+            <span class="line2">${isResumed ? `resume from sentence ${resumed.sentenceIndex + 1}` : esc(c.label)}</span>
+          </span>
+          <span class="play-ico">▶</span>
+        </button>`;
+    })
+    .join('');
+
+  area.innerHTML = `
+    <div class="story-card card" style="margin-top:20px">
+      <div class="story-head">
+        <div class="story-cover">📖</div>
+        <div class="story-meta">
+          <h2>${esc(story.title || 'Story')}</h2>
+          ${story.author ? `<div class="sub">by ${esc(story.author)}</div>` : ''}
+          <div class="story-badges">
+            <span class="badge green">${story.site === 'royalroad' ? 'Royal Road' : 'Novel Phoenix'}</span>
+            <span class="badge">${story.totalChapters != null ? story.totalChapters + ' chapters' : story.chapters.length + ' chapters shown'}</span>
+            ${resumed ? `<span class="badge green">● resumed</span>` : ''}
+          </div>
+        </div>
+        <div class="row">
+          ${state.pendingChapterUrl ? `<button class="btn btn-green" id="btn-play-now">▶ Play the pasted chapter</button>` : ''}
+        </div>
+      </div>
+      <div class="chapter-search"><input id="chapter-search" type="text" placeholder="Search chapters… (e.g. “42” or a keyword)" /></div>
+      <div class="chapter-list" id="chapter-list">${list}</div>
+      ${story.hasMore ? `
+        <div class="chapter-load-more">
+          <button class="btn btn-ghost btn-sm" id="btn-more">Load more chapters (page ${story.page + 1})${story.nextPageUrl ? '' : ''}</button>
+        </div>` : ''}
+    </div>`;
+
+  const search = $('#chapter-search', area);
+  search.addEventListener('input', () => {
+    const q = search.value.trim().toLowerCase();
+    $$('.chapter-item', area).forEach((item) => {
+      item.style.display = item.textContent.toLowerCase().includes(q) ? '' : 'none';
+    });
+  });
+
+  const listEl = $('#chapter-list', area);
+  $$('.chapter-item', listEl).forEach((item) =>
+    item.addEventListener('click', () => openChapter(item.dataset.url, { fromIndex: resumed && resumed.chapterUrl === item.dataset.url ? resumed.sentenceIndex : 0 }))
+  );
+
+  const moreBtn = $('#btn-more', area);
+  if (moreBtn) {
+    moreBtn.addEventListener('click', async () => {
+      moreBtn.disabled = true;
+      moreBtn.textContent = 'Loading…';
+      try {
+        const next = await api('/api/story/chapters', { method: 'POST', body: { url: story.nextPageUrl } });
+        const prev = state.story;
+        state.story = { ...next, chapters: [...prev.chapters, ...next.chapters] };
+        renderStoryArea(area);
+      } catch (err) {
+        reportError('loading more chapters', err);
+        moreBtn.disabled = false;
+        moreBtn.textContent = 'Load more chapters — try again';
+      }
+    });
+  }
+
+  const playNow = $('#btn-play-now', area);
+  if (playNow) {
+    playNow.addEventListener('click', () => {
+      const url = state.pendingChapterUrl;
+      state.pendingChapterUrl = null;
+      openChapter(url, {});
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reader
+// ---------------------------------------------------------------------------
+
+async function openChapter(url, opts = {}) {
+  stopPlayback();
+  state.view = 'reader';
+  state.chapter = null;
+  state.chapterUrl = url;
+  render();
+  window.scrollTo(0, 0);
+  const holder = $('#reader-holder');
+  if (holder) holder.innerHTML = `<div class="story-loading"><div class="spinner"></div><p>Fetching ${esc(chapterLabel(url))}…</p></div>`;
+  try {
+    const data = await fetchChapterData(url);
+    state.chapter = data.chapter;
+    state.chapterUrl = data.chapter.url;
+    if (!state.story) {
+      state.story = { url: storyKeyFor(data.chapter.url), title: data.chapter.storyTitle, site: data.chapter.site, chapters: [] };
+    }
+      const sentenceCount = data.chapter.sentences?.length || 0;
+    if (!sentenceCount) throw new ApiError(422, 'empty_content', 'This chapter has no readable text.', false);
+    const explicitIndex = typeof opts.fromIndex === 'number';
+    state.currentIndex = explicitIndex ? Math.max(0, Math.min(opts.fromIndex, sentenceCount - 1)) : 0;
+    state.resumeOffsetMs = 0;
+    state.resumeOffsetIndex = null;
+    state._resumeHandled = explicitIndex;
+    renderReader();
+    window.scrollTo(0, 0);
+    highlightSentence(state.currentIndex, true);
+  } catch (err) {
+    reportError('loading chapter', err);
+    if (holder) {
+      holder.innerHTML = `<div class="empty-state">
+        <div class="big">📭</div>
+        <p><strong>Couldn’t load that chapter.</strong></p>
+        <p class="muted">${esc(err.message)}</p>
+        <p class="hint">If it’s an early-access chapter, add your own session cookie under Settings → Site access. We never bypass paywalls or logins.</p>
+        <button class="btn btn-ghost" id="btn-back-story">← Back to chapters</button>
+      </div>`;
+      $('#btn-back-story', holder).addEventListener('click', () => showHome());
+    }
+  }
+}
+
+function renderReader() {
+  renderTopbar();
+  const app = $('#app');
+  const ch = state.chapter;
+  const holder = el(`<main class="page" id="reader-holder"></main>`);
+  app.appendChild(holder);
+  if (!ch) {
+    holder.innerHTML = `<div class="story-loading"><div class="spinner"></div><p>Loading…</p></div>`;
+    return;
+  }
+
+  const sentences = ch.sentences || [];
+  const total = sentences.length;
+  const key = storyKeyFor(ch.url);
+  const pos = state.positions[key];
+
+  // group sentences by block
+  const blocksByIndex = new Map();
+  ch.blocks.forEach((b, i) => blocksByIndex.set(i, b));
+  const byBlock = new Map();
+  sentences.forEach((s) => {
+    if (!byBlock.has(s.blockIndex)) byBlock.set(s.blockIndex, []);
+    byBlock.get(s.blockIndex).push(s);
+  });
+
+  const body = [];
+  for (const [blockIndex, sents] of byBlock) {
+    const block = blocksByIndex.get(blockIndex);
+    if (!block) continue;
+    if (block.kind === 'sceneBreak') continue;
+    if (block.kind === 'heading') {
+      body.push(`<div class="heading-block">${sents.map((s) => sentenceSpan(s)).join(' ')}</div>`);
+      continue;
+    }
+    if (block.kind === 'authorNote') {
+      body.push(`<div class="author-note-block"><div class="note-label">${esc(block.label || 'Author’s note')}</div>${sents.map((s) => sentenceSpan(s)).join(' ')}</div>`);
+      continue;
+    }
+    body.push(`<p class="para">${sents.map((s) => sentenceSpan(s)).join(' ')}</p>`);
+  }
+
+  holder.innerHTML = `
+    <div class="reader-top">
+      <button class="btn btn-ghost btn-sm" id="btn-back">← Chapters</button>
+      <span class="story-name">${esc(ch.storyTitle || '')}</span>
+      <span class="flex-1"></span>
+      ${ch.nextChapterUrl ? `<button class="tool-btn" id="btn-next-ch">Next chapter →</button>` : ''}
+    </div>
+    <h1 class="reader-chapter-title">${esc(ch.title || 'Untitled chapter')}</h1>
+    <div class="reader-toolbar card">
+      <button class="play-btn" id="btn-play" aria-label="Play reading" aria-pressed="false" aria-describedby="play-help">▶</button>
+      <span id="play-help" class="sr-only">Reading controls. Use the sentence buttons to move through the chapter.</span>
+      <button class="tool-btn" id="btn-prev">⏮ Sentence</button>
+      <button class="tool-btn" id="btn-next">Sentence ⏭</button>
+      <span class="divider"></span>
+      <span class="rate-pill">
+        <button id="rate-down" aria-label="Slower">−</button>
+        <span class="val" id="rate-val">${state.speed.toFixed(1)}×</span>
+        <button id="rate-up" aria-label="Faster">+</button>
+      </span>
+      <span class="divider"></span>
+      <button class="tool-btn" id="btn-voice">🎙 Voice: ${esc(currentVoiceName())}</button>
+      <button class="tool-btn ${state.settings.autoNext ? 'on' : ''}" id="btn-autonext" title="Auto-advance to the next chapter" aria-pressed="${state.settings.autoNext}">⏭ Auto</button>
+    </div>
+    <div class="progress-line">
+      <span id="pos-label">1 / ${total}</span>
+      <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+      <span id="ch-label">${esc(ch.storyTitle ? chapterLabel(ch.url) : '')}</span>
+    </div>
+    <div class="audio-seek" aria-label="Reading position">
+      <span class="seek-time" id="seek-current">0:00</span>
+      <input id="seekbar" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek through the reading" aria-valuetext="0:00 of --:--">
+      <span class="seek-time" id="seek-duration">--:--</span>
+    </div>
+    <div class="sentence-block">${body.join('\n')}</div>
+    ${pos ? `<div class="chapter-divider">🎧 You were here before — jumped back to sentence ${pos.sentenceIndex + 1}.</div>` : ''}
+  `;
+
+  $('#btn-back', holder).addEventListener('click', () => showHome());
+  const bNext = $('#btn-next-ch', holder);
+  if (bNext) bNext.addEventListener('click', () => openChapter(ch.nextChapterUrl, {}));
+  $('#btn-play', holder).addEventListener('click', togglePlay);
+  $('#btn-prev', holder).addEventListener('click', () => { stopPlayback(); goTo(state.currentIndex - 1); });
+  $('#btn-next', holder).addEventListener('click', () => { stopPlayback(); goTo(state.currentIndex + 1); });
+  $('#rate-down', holder).addEventListener('click', () => setSpeed(state.speed - 0.1));
+  $('#rate-up', holder).addEventListener('click', () => setSpeed(state.speed + 0.1));
+  $('#btn-voice', holder).addEventListener('click', () => openSettings());
+  $('#seekbar', holder).addEventListener('input', (e) => seekPlayback(Number(e.target.value) / 1000));
+  $('#btn-autonext', holder).addEventListener('click', () => {
+    state.settings.autoNext = !state.settings.autoNext;
+    $('#btn-autonext', holder).classList.toggle('on', state.settings.autoNext);
+    $('#btn-autonext', holder).setAttribute('aria-pressed', String(state.settings.autoNext));
+    announce(state.settings.autoNext ? 'Auto advance enabled.' : 'Auto advance disabled.');
+    saveSettings().catch(() => {});
+  });
+
+  $$('.sentence', holder).forEach((n) => {
+    const choose = () => {
+      stopPlayback();
+      goTo(Number(n.dataset.i));
+    };
+    n.addEventListener('click', choose);
+    n.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        choose();
+      }
+    });
+  });
+
+  // resume to saved position if the caller didn't override
+  if (pos && !state._resumeHandled) {
+    state._resumeHandled = true;
+    state.currentIndex = Math.min(pos.sentenceIndex, total - 1);
+    state.resumeOffsetMs = Math.max(0, Number(pos.offsetMs) || 0);
+    state.resumeOffsetIndex = state.currentIndex;
+    highlightSentence(state.currentIndex, true);
+  } else {
+    state._resumeHandled = true;
+  }
+  updateProgress();
+  updateMediaSession();
+  renderMiniPlayer();
+}
+
+function renderMiniPlayer() {
+  document.querySelector('#mini-player')?.remove();
+  const ch = state.chapter;
+  if (!ch) return;
+
+  const mini = el(`
+    <aside class="mini-player" id="mini-player" aria-label="Now playing">
+      <button class="mini-play" id="mini-play" aria-label="Play reading" aria-pressed="false">▶</button>
+      <div class="mini-copy">
+        <strong id="mini-title">${esc(ch.title || 'Untitled chapter')}</strong>
+        <span><span id="mini-position">${state.currentIndex + 1} / ${ch.sentences?.length || 0}</span> · <span id="mini-status">Ready to listen</span></span>
+      </div>
+      <div class="mini-speed" aria-label="Playback speed">
+        <button id="mini-rate-down" aria-label="Slower">−</button>
+        <span id="mini-rate-val">${state.speed.toFixed(1)}×</span>
+        <button id="mini-rate-up" aria-label="Faster">+</button>
+      </div>
+      <div class="mini-timeline">
+        <span class="seek-time" id="mini-current">0:00</span>
+        <input id="mini-seekbar" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek through the reading" aria-valuetext="0:00 of --:--">
+        <span class="seek-time" id="mini-duration">--:--</span>
+      </div>
+    </aside>`);
+  document.body.appendChild(mini);
+
+  $('#mini-play', mini).addEventListener('click', togglePlay);
+  $('#mini-rate-down', mini).addEventListener('click', () => setSpeed(state.speed - 0.1));
+  $('#mini-rate-up', mini).addEventListener('click', () => setSpeed(state.speed + 0.1));
+  $('#mini-seekbar', mini).addEventListener('input', (e) => seekPlayback(Number(e.target.value) / 1000));
+  updatePlayBtn();
+  updateSeekUi(state.serverAudio?.currentTime || 0, state.serverAudio?.duration || 0);
+}
+
+function removeMiniPlayer() {
+  document.querySelector('#mini-player')?.remove();
+}
+
+function sentenceSpan(s) {
+  return `<span class="sentence ${s.dialogue ? 'dlg' : ''}${s.emphasis ? ' emph' : ''}" data-i="${s.index}" role="button" tabindex="0" aria-label="Sentence ${s.index + 1}: ${esc(s.text)}">${esc(s.text)}</span>`;
+}
+
+function currentVoiceName() {
+  const p = providerById(state.settings.ttsProviderId);
+  const v = state.settings.voice;
+  if (v && v.name && v.name !== 'Default') return v.name.split(' · ')[0];
+  return p ? p.name.split('(')[0].trim() : 'Browser voice';
+}
+
+function highlightSentence(i, scroll = false) {
+  $$('.sentence').forEach((n) => n.classList.toggle('active', Number(n.dataset.i) === i));
+  const elNode = $(`.sentence[data-i="${i}"]`);
+  if (elNode && scroll) {
+    elNode.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+  ['#pos-label', '#mini-position'].forEach((selector) => {
+    const node = $(selector);
+    if (node) node.textContent = `${i + 1} / ${state.chapter?.sentences?.length || 0}`;
+  });
+  updateProgress();
+  savePositionDebounced();
+}
+
+function updateProgress() {
+  const total = state.chapter?.sentences?.length || 0;
+  const fill = $('#progress-fill');
+  if (fill && total) fill.style.width = `${((state.currentIndex + 1) / total) * 100}%`;
+}
+
+function goTo(i) {
+  const total = state.chapter?.sentences?.length || 0;
+  state.currentIndex = Math.max(0, Math.min(i, total - 1));
+  highlightSentence(state.currentIndex, true);
+}
+
+function setSpeed(v) {
+  state.speed = Math.max(0.5, Math.min(2, Math.round(v * 10) / 10));
+  ['#rate-val', '#mini-rate-val'].forEach((selector) => {
+    const val = $(selector);
+    if (val) val.textContent = state.speed.toFixed(1) + '×';
+  });
+  if (state.playing) {
+    if (state.settings.ttsProviderId === 'browser-speech') {
+      // restart current sentence at the new speed
+      const idx = state.currentIndex;
+      stopPlayback();
+      state.playing = true;
+      state.stopped = false;
+      updatePlayBtn();
+      updateMediaSession();
+      speakSentence(idx);
+    } else if (state.serverAudio) {
+      state.serverAudio.playbackRate = state.speed;
+      updateMediaSession();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Playback
+// ---------------------------------------------------------------------------
+
+function togglePlay() {
+  const btn = $('#btn-play');
+  if (state.playing && !state.paused) {
+    pausePlayback();
+    return;
+  }
+  if (state.paused) {
+    resumePlayback();
+    return;
+  }
+  startPlayback(state.currentIndex);
+  if (btn) btn.textContent = '❚❚';
+}
+
+function startPlayback(fromIndex = state.currentIndex) {
+  if (!state.chapter?.sentences?.length) {
+    toast('Nothing to play yet — open a chapter first.', 'warn');
+    return;
+  }
+  state.stopped = false;
+  state.paused = false;
+  state.playing = true;
+  state.currentIndex = fromIndex;
+  state.audioOffsetMs = state.resumeOffsetIndex === fromIndex ? state.resumeOffsetMs : 0;
+  updatePlayBtn();
+  updateMediaSession();
+  speakSentence(fromIndex);
+}
+
+function updatePlayBtn() {
+  const active = state.playing && !state.paused;
+  const label = active ? 'Pause reading' : state.paused ? 'Resume reading' : 'Play reading';
+  ['#btn-play', '#mini-play'].forEach((selector) => {
+    const btn = $(selector);
+    if (!btn) return;
+    btn.textContent = active ? '❚❚' : '▶';
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  const status = $('#mini-status');
+  if (status) status.textContent = active ? 'Playing' : state.paused ? 'Paused' : 'Ready to listen';
+}
+
+function pausePlayback() {
+  if (state.playbackWatchdog) { clearTimeout(state.playbackWatchdog); state.playbackWatchdog = null; }
+  if (state.settings.ttsProviderId === 'browser-speech') {
+    if (!('speechSynthesis' in window)) {
+      reportError('playback', new Error('Speech is not supported in this browser. Choose a server voice or use the text view.'));
+      return;
+    }
+    speechSynthesis.pause();
+    state.paused = true;
+    updatePlayBtn();
+    updateMediaSession();
+    savePositionNow();
+    return;
+  }
+  if (state.serverAudio) {
+    state.serverAudio.pause();
+    state.paused = true;
+    updatePlayBtn();
+    updateMediaSession();
+    savePositionNow();
+  } else if (state.playing) {
+    // Synthesis is asynchronous. Remember an immediate pause so the audio
+    // does not start unexpectedly after the user taps pause while it loads.
+    state.paused = true;
+    updatePlayBtn();
+    updateMediaSession();
+    savePositionNow();
+  }
+}
+
+function resumePlayback() {
+  if (state.settings.ttsProviderId === 'browser-speech') {
+    if (!('speechSynthesis' in window)) return;
+    state.paused = false;
+    updatePlayBtn();
+    updateMediaSession();
+    if (state.pendingAdvance) {
+      state.pendingAdvance = false;
+      nextSentenceAuto();
+    } else if (state.pendingSpeech || !speechSynthesis.speaking) {
+      state.pendingSpeech = false;
+      speakSentence(state.currentIndex);
+    } else {
+      speechSynthesis.resume();
+    }
+    announce('Reading resumed.');
+    return;
+  }
+  if (state.serverAudio) {
+    state.serverAudio.play().then(() => {
+      state.paused = false;
+      updatePlayBtn();
+      updateMediaSession();
+      announce('Reading resumed.');
+    }).catch((err) => {
+      state.paused = true;
+      updatePlayBtn();
+      reportError('audio playback', new Error(`Audio could not resume. Tap play again or choose the browser voice. ${err.message || ''}`.trim()));
+    });
+  }
+}
+
+function stopPlayback() {
+  state.stopped = true;
+  if (state.playbackWatchdog) { clearTimeout(state.playbackWatchdog); state.playbackWatchdog = null; }
+  state.paused = false;
+  state.playing = false;
+  state.pendingSpeech = false;
+  state.pendingAdvance = false;
+  state.speakToken++;
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+  disposeServerAudio();
+  state.audioOffsetMs = 0;
+  state.browserOffsetMs = 0;
+  updatePlayBtn();
+  updateMediaSession();
+}
+
+function nextSentenceAuto() {
+  const total = state.chapter?.sentences?.length || 0;
+  if (state.currentIndex + 1 < total) {
+    state.currentIndex += 1;
+    speakSentence(state.currentIndex);
+    return;
+  }
+  // chapter finished
+  handleChapterEnd();
+}
+
+function speakSentence(i) {
+  const ch = state.chapter;
+  if (!ch) return;
+  const s = ch.sentences[i];
+  if (!s) return;
+  state.currentIndex = i;
+  state.audioOffsetMs = state.resumeOffsetIndex === i ? state.resumeOffsetMs : 0;
+  if (state.resumeOffsetIndex !== i) state.resumeOffsetMs = 0;
+  highlightSentence(i, true);
+
+  if (state.settings.ttsProviderId === 'browser-speech') {
+    speakBrowser(s);
+  } else {
+    speakServerAudio(s);
+  }
+}
+
+// --- browser Web Speech engine --------------------------------------------
+
+function speakBrowser(s) {
+  const token = ++state.speakToken;
+  const tts = state.settings;
+  if (!('speechSynthesis' in window)) {
+    reportError('playback', new Error('This browser has no speech synthesis. Pick another voice provider in Settings.'));
+    stopPlayback();
+    return;
+  }
+  const gap = s.prosody.pauseBeforeMs || 0;
+  const go = () => {
+    if (state.stopped || token !== state.speakToken) return;
+    if (state.paused) {
+      state.pendingSpeech = true;
+      return;
+    }
+      const speechRate = clamp(tts.baseRate * state.speed * s.prosody.rate, 0.5, 2);
+    const resumeRatio = state.resumeOffsetIndex === s.index && state.resumeOffsetMs > 0
+      ? clamp(state.resumeOffsetMs / Math.max(1, estimateSpeakMs(s.text, speechRate)), 0, 0.95)
+      : 0;
+    const speechText = resumeRatio > 0 ? s.text.slice(Math.floor(s.text.length * resumeRatio)) : s.text;
+    const u = new SpeechSynthesisUtterance(speechText);
+    u.onstart = () => announce(`Reading sentence ${s.index + 1}.`);
+    u.onboundary = (event) => {
+      if (typeof event.charIndex !== 'number') return;
+      const ratio = s.text.length ? clamp(event.charIndex / s.text.length, 0, 1) : 0;
+      state.browserOffsetMs = estimateSpeakMs(s.text, u.rate) * ratio;
+      state.audioOffsetMs = state.browserOffsetMs;
+      updateSeekUi(ratio, 1);
+      savePositionDebounced();
+    };
+    const voice = state.browserVoices.find((v) => v.name === tts.voice.id);
+    if (voice) u.voice = voice;
+    u.lang = (voice?.lang || tts.voice.languageCode || 'en-US');
+    u.rate = speechRate;
+    if (resumeRatio > 0) {
+      state.resumeOffsetMs = 0;
+      state.resumeOffsetIndex = null;
+      state.browserOffsetMs = 0;
+    }
+    u.pitch = clamp(1 + (s.prosody.pitch / 12) * 0.8, 0.4, 1.8);
+    u.volume = clamp((s.prosody.volume / 100), 0, 1);
+    let settled = false;
+    const settle = () => {
+      if (settled || state.stopped || token !== state.speakToken) return;
+      settled = true;
+      if (state.playbackWatchdog) {
+        clearTimeout(state.playbackWatchdog);
+        state.playbackWatchdog = null;
+      }
+      const after = s.prosody.pauseAfterMs || 0;
+      if (after > 0) {
+        setTimeout(() => {
+          if (state.stopped || token !== state.speakToken) return;
+          if (state.paused) {
+            state.pendingAdvance = true;
+            return;
+          }
+          nextSentenceAuto();
+        }, after);
+      } else {
+        nextSentenceAuto();
+      }
+    };
+    u.onend = settle;
+    u.onerror = (e) => {
+      if (state.stopped || token !== state.speakToken) return;
+      if (e.error === 'interrupted' || e.error === 'canceled') return; // a newer speak() superseded us
+      reportError('speech synthesis', new Error(`Speech failed (${e.error || 'unknown'}).`));
+      // A failed utterance must not silently skip ahead or leave a stuck queue.
+      settled = true;
+      if (state.playbackWatchdog) {
+        clearTimeout(state.playbackWatchdog);
+        state.playbackWatchdog = null;
+      }
+      stopPlayback();
+    };
+    speechSynthesis.speak(u);
+
+    // Watchdog: if the engine never reports an end (external cancel, dead
+    // audio backend, silent drop), make sure playback still advances instead
+    // of freezing on one sentence forever.
+    const expectedMs = estimateSpeakMs(s.text, u.rate);
+    state.playbackWatchdog = setTimeout(() => {
+      if (state.stopped || token !== state.speakToken || state.paused) return;
+      if (speechSynthesis.speaking && !speechSynthesis.paused) return;
+      settle();
+    }, expectedMs + 5000);
+  };
+  if (gap > 0) {
+    setTimeout(go, Math.min(gap, 2500));
+  } else {
+    go();
+  }
+}
+
+function estimateSpeakMs(text, rate) {
+  const words = Math.max(1, text.split(/\s+/).length);
+  return Math.round((words * 0.32 * 1000) / Math.max(0.5, rate));
+}
+
+// --- server TTS audio engine ----------------------------------------------
+
+function disposeServerAudio() {
+  const audio = state.serverAudio;
+  if (audio) {
+    audio.onloadedmetadata = null;
+    audio.ontimeupdate = null;
+    audio.onplay = null;
+    audio.onpause = null;
+    audio.onended = null;
+    audio.onerror = null;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    state.serverAudio = null;
+  }
+  if (state.serverAudioUrl) {
+    URL.revokeObjectURL(state.serverAudioUrl);
+    state.serverAudioUrl = null;
+  }
+}
+
+async function speakServerAudio(s) {
+  const token = ++state.speakToken;
+  disposeServerAudio();
+  try {
+    const key = audioCacheKey(s);
+    let blob = await localCacheGet('audio', key);
+    if (!(blob instanceof Blob)) {
+      const res = await fetch('/api/synthesize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}),
+        },
+        body: JSON.stringify({
+          sentence: s,
+          chapterUrl: state.chapter?.url,
+          chapterHash: state.chapter?.rawHtmlHash || state.chapter?.url,
+          settings: state.settings,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        throw new ApiError(res.status, data?.error?.code || 'synthesize', data?.error?.message || `Synthesis failed (${res.status}).`, data?.error?.retryable);
+      }
+      blob = await res.blob();
+      void localCachePut('audio', key, blob, 120);
+      announce('Audio generated and cached on this device.');
+    } else {
+      announce('Playing cached audio.');
+    }
+    if (state.stopped || token !== state.speakToken) return;
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    audio.preload = 'auto';
+    audio.playbackRate = state.speed;
+    state.serverAudio = audio;
+    state.serverAudioUrl = url;
+    const restoreOffset = state.audioOffsetMs || 0;
+    audio.onloadedmetadata = () => {
+      if (restoreOffset > 0 && state.resumeOffsetIndex === s.index) {
+        audio.currentTime = Math.min(restoreOffset / 1000, Math.max(0, audio.duration - 0.05));
+      }
+      updateSeekUi(audio.currentTime, audio.duration);
+      updateMediaSession();
+    };
+    audio.ontimeupdate = () => {
+      state.audioOffsetMs = audio.currentTime * 1000;
+      updateSeekUi(audio.currentTime, audio.duration);
+      savePositionDebounced();
+      updateMediaSession();
+    };
+    audio.onplay = () => {
+      state.paused = false;
+      updatePlayBtn();
+      updateMediaSession();
+    };
+    audio.onpause = () => {
+      if (!state.stopped && !audio.ended) {
+        state.paused = true;
+        updatePlayBtn();
+        updateMediaSession();
+      }
+    };
+    audio.onended = () => {
+      if (state.stopped || token !== state.speakToken || state.serverAudio !== audio) return;
+      state.audioOffsetMs = 0;
+      // Release the completed node before starting the next sentence.
+      disposeServerAudio();
+      nextSentenceAuto();
+    };
+    audio.onerror = () => {
+      if (state.stopped || token !== state.speakToken || state.serverAudio !== audio) return;
+      reportError('audio playback', new Error('Could not play the synthesized audio. Try the browser voice or retry this sentence.'));
+      stopPlayback();
+    };
+    if (state.paused) {
+      updatePlayBtn();
+      updateMediaSession();
+      return;
+    }
+    await audio.play();
+  } catch (err) {
+    if (state.stopped || token !== state.speakToken) return;
+    reportError('synthesizing audio', err);
+    // Do not leave the player looking active after a provider/autoplay failure.
+    stopPlayback();
+    toast('Audio could not start. Tap Play again or choose Browser voice in Settings.', 'warn');
+  }
+}
+
+function seekPlayback(ratio) {
+  const clamped = clamp(ratio, 0, 1);
+  if (state.serverAudio && Number.isFinite(state.serverAudio.duration) && state.serverAudio.duration > 0) {
+    state.serverAudio.currentTime = clamped * state.serverAudio.duration;
+    state.audioOffsetMs = state.serverAudio.currentTime * 1000;
+    updateSeekUi(state.serverAudio.currentTime, state.serverAudio.duration);
+    savePositionDebounced();
+    return;
+  }
+  // Web Speech has no portable timeline. Map the seek gesture to a sentence.
+  const total = state.chapter?.sentences?.length || 0;
+  if (!total) return;
+  const wasPlaying = state.playing && !state.paused;
+  stopPlayback();
+  goTo(Math.min(total - 1, Math.floor(clamped * total)));
+  if (wasPlaying) startPlayback(state.currentIndex);
+}
+
+// --- chapter progression ---------------------------------------------------
+
+async function handleChapterEnd() {
+  const ch = state.chapter;
+  const tts = state.settings;
+  highlightSentence(state.currentIndex, false);
+
+  if (!ch.nextChapterUrl) {
+    stopPlayback();
+    toastOk('🎉 You finished the story! That was the last chapter.');
+    return;
+  }
+  if (!tts.autoNext) {
+    stopPlayback();
+    toast('End of chapter. Auto-next is off — hit play for the next one.', 'ok');
+    return;
+  }
+
+  const announce = tts.announceNextChapter ? chapterLabel(ch.nextChapterUrl) : null;
+  const pauseMs = tts.interChapterPauseMs;
+
+  const finish = async () => {
+    try {
+      const data = await fetchChapterData(ch.nextChapterUrl);
+      if (state.stopped) return;
+      state.chapter = data.chapter;
+      state.chapterUrl = data.chapter.url;
+      state.currentIndex = 0;
+      renderReader();
+      window.scrollTo(0, 0);
+      toastOk(`Now playing ${chapterLabel(ch.nextChapterUrl)}`);
+      startPlayback(0);
+    } catch (err) {
+      reportError('auto-next chapter', err);
+      stopPlayback();
+      toast(`Auto-next failed: ${err.message}`, 'warn');
+    }
+  };
+
+  if (announce && state.settings.ttsProviderId === 'browser-speech' && 'speechSynthesis' in window) {
+    const u = new SpeechSynthesisUtterance(announce);
+    u.rate = state.speed * 0.9;
+    const voice = state.browserVoices.find((v) => v.name === state.settings.voice.id);
+    if (voice) u.voice = voice;
+    u.onend = () => setTimeout(finish, pauseMs);
+    speechSynthesis.speak(u);
+  } else {
+    setTimeout(finish, pauseMs);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Position persistence
+// ---------------------------------------------------------------------------
+
+let positionTimer = null;
+
+function savePositionDebounced() {
+  if (positionTimer) return;
+  positionTimer = setTimeout(() => {
+    positionTimer = null;
+    savePositionNow();
+  }, 1200);
+}
+
+async function savePositionNow() {
+  const ch = state.chapter;
+  if (!ch) return;
+  const key = storyKeyFor(ch.url);
+  const position = {
+    storyKey: key,
+    chapterUrl: ch.url,
+    sentenceIndex: state.currentIndex,
+    offsetMs: state.serverAudio && Number.isFinite(state.serverAudio.currentTime)
+      ? Math.round(state.serverAudio.currentTime * 1000)
+      : Math.round(state.browserOffsetMs || 0),
+    updatedAt: new Date().toISOString(),
+  };
+  state.positions[key] = position;
+  try {
+    localStorage.setItem('vr_positions', JSON.stringify(state.positions));
+  } catch { /* ignore */ }
+  try {
+    await api('/api/position', { method: 'PUT', body: { storyKey: key, position } });
+  } catch { /* positions are best-effort */ }
+}
+
+function loadLocalPositions() {
+  try {
+    const raw = localStorage.getItem('vr_positions');
+    if (raw) state.positions = JSON.parse(raw) || {};
+  } catch {
+    state.positions = {};
+  }
+}
+
+async function loadSavedPositions() {
+  try {
+    const data = await api('/api/positions');
+    const remote = data?.positions && typeof data.positions === 'object' ? data.positions : {};
+    state.positions = { ...state.positions, ...remote };
+    localStorage.setItem('vr_positions', JSON.stringify(state.positions));
+  } catch (err) {
+    // Local positions remain usable when the account service is unavailable.
+    reportError('loading saved positions', err);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Settings drawer
+// ---------------------------------------------------------------------------
+
+let settingsDrawerEl = null;
+let settingsBackdropEl = null;
+
+function openSettings() {
+  const tpl = $('#tpl-settings-drawer');
+  const frag = tpl.content.cloneNode(true);
+  const drawer = frag.querySelector('.drawer');
+  const backdrop = frag.querySelector('.drawer-backdrop');
+  const body = $('#settings-body', drawer);
+  document.body.appendChild(frag);
+  settingsDrawerEl = drawer;
+  settingsBackdropEl = backdrop;
+  buildSettingsBody(body);
+
+  $$('[data-close]', drawer).forEach((n) => n.addEventListener('click', closeSettings));
+  $('#settings-save', drawer).addEventListener('click', async () => {
+    const btn = $('#settings-save', drawer);
+    btn.disabled = true;
+    btn.textContent = 'Saving…';
+    try {
+      await saveSettings();
+      toastOk('Settings saved.');
+      // re-render the voice button label in the reader
+      const vBtn = $('#btn-voice');
+      if (vBtn) vBtn.textContent = `🎙 Voice: ${currentVoiceName()}`;
+      closeSettings();
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'Save settings';
+      toast(err.message, 'err');
+    }
+  });
+  $('#settings-reset', drawer).addEventListener('click', () => {
+    state.settings = mergeSettings(null);
+    buildSettingsBody(body);
+    toast('Settings reset to defaults (not saved yet).', 'ok');
+  });
+
+  if (settingsBackdropEl) settingsBackdropEl.addEventListener('click', closeSettings);
+}
+
+function closeSettings() {
+  settingsDrawerEl?.remove();
+  settingsBackdropEl?.remove();
+  settingsBackdropEl = null;
+  settingsDrawerEl = null;
+}
+
+function buildSettingsBody(body) {
+  const tts = state.settings;
+  const provider = providerById(tts.ttsProviderId);
+
+  const providerCards = state.providers
+    .map((p) => {
+      const selected = p.id === tts.ttsProviderId;
+      const badge = p.clientSide
+        ? '<span class="p-badge demo">free · on-device</span>'
+        : p.available            ? '<span class="p-badge ok">credentials set · test</span>'
+          : p.needsCredentials
+            ? '<span class="p-badge off">needs API key</span>'
+            : '<span class="p-badge ok">ready</span>';
+      const unavailable = p.needsCredentials && !p.available;
+      const voices = voicesFor(p);
+      const voiceOpts = voices.length
+        ? voices
+            .map((v) => `<option value="${esc(v.id)}" ${selected && v.id === tts.voice.id ? 'selected' : ''}>${esc(v.name)}</option>`)
+            .join('')
+        : '<option value="" disabled>No voices available</option>';
+      return `
+        <div class="provider-card ${selected ? 'selected' : ''}${p.needsCredentials && !p.available ? ' unavailable' : ''}" data-provider="${p.id}" role="radio" aria-checked="${selected}" tabindex="0">
+          <div class="p-row">
+            <span class="p-radio" aria-hidden="true"></span>
+            <span class="p-name">${esc(p.name)}</span>
+            ${badge}
+          </div>
+          <div class="p-voices">
+            <div class="voice-row">
+              <select data-voice-select data-provider="${p.id}" aria-label="${esc(p.name)} voice" ${unavailable ? 'disabled' : ''}>${voiceOpts}</select>
+              <button class="preview-btn" data-preview data-provider="${p.id}" title="Play a real voice preview" aria-label="Play a real preview of ${esc(p.name)} voice" ${p.needsCredentials && !p.available ? 'disabled' : ''}>▶</button>
+              ${!p.clientSide ? `<button class="verify-btn" data-verify data-provider="${p.id}" title="Test this provider" aria-label="Test ${esc(p.name)} provider" ${p.needsCredentials && !p.available ? 'disabled' : ''}>Test</button>` : ''}
+            </div>
+            ${p.needsCredentials && !p.available ? `<p class="hint">Set ${esc(p.credentialHint || 'the provider credentials')} in Render’s Environment settings to unlock ${esc(p.name)} voices.</p>` : p.needsCredentials ? '<p class="hint">Credentials are present. Use Preview or Test to make a live provider request.</p>' : ''}
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  body.innerHTML = `
+    <div class="setting-group">
+      <h4>Voice</h4>
+      <div class="provider-list" role="radiogroup" aria-label="Voice provider">
+        ${providerCards}
+      </div>
+      <div class="field" style="margin-top:12px">
+        <label for="preview-text">Voice preview text</label>
+        <textarea id="preview-text" maxlength="240">${esc(SAMPLE_TEXT)}</textarea>
+      </div>
+    </div>
+
+    <div class="setting-group">
+      <h4>Delivery</h4>
+      <div class="slider-row">
+        <label for="set-rate">Speech rate</label>
+        <input type="range" id="set-rate" min="0.5" max="2" step="0.05" value="${tts.baseRate}">
+        <output>${tts.baseRate.toFixed(2)}×</output>
+      </div>
+      <div class="slider-row">
+        <label for="set-expr">Expressiveness</label>
+        <input type="range" id="set-expr" min="0" max="1" step="0.05" value="${tts.expressiveness}">
+        <output>${Math.round(tts.expressiveness * 100)}%</output>
+      </div>
+      <div class="slider-row">
+        <label for="set-dlg">Dialogue pitch shift</label>
+        <input type="range" id="set-dlg" min="0" max="6" step="0.5" value="${tts.dialogueShift}">
+        <output>+${tts.dialogueShift} st</output>
+      </div>
+      <div class="toggle-row">
+        <label for="set-dlgv">Tint dialogue voices differently</label>
+        <span class="switch"><input type="checkbox" id="set-dlgv" ${tts.dialogueVoicing ? 'checked' : ''}><span class="sl"></span></span>
+      </div>
+      <div class="toggle-row">
+        <label for="set-emph">Emphasize <em>italicized</em> &amp; <strong>bold</strong> text</label>
+        <span class="switch"><input type="checkbox" id="set-emph" ${tts.emphasisOn ? 'checked' : ''}><span class="sl"></span></span>
+      </div>
+    </div>
+
+    <div class="setting-group">
+      <h4>Chapters</h4>
+      <div class="toggle-row">
+        <label for="set-auto">Auto-advance to the next chapter</label>
+        <span class="switch"><input type="checkbox" id="set-auto" ${tts.autoNext ? 'checked' : ''}><span class="sl"></span></span>
+      </div>
+      <div class="toggle-row">
+        <label for="set-announce">Announce the next chapter (“Chapter 42”)</label>
+        <span class="switch"><input type="checkbox" id="set-announce" ${tts.announceNextChapter ? 'checked' : ''}><span class="sl"></span></span>
+      </div>
+      <div class="slider-row">
+        <label for="set-pause">Gap between chapters</label>
+        <input type="range" id="set-pause" min="0" max="6000" step="200" value="${tts.interChapterPauseMs}">
+        <output>${(tts.interChapterPauseMs / 1000).toFixed(1)}s</output>
+      </div>
+    </div>
+
+    <div class="setting-group">
+      <h4>Content</h4>
+      <div class="toggle-row">
+        <label for="set-notes">Read author’s / translator’s notes</label>
+        <span class="switch"><input type="checkbox" id="set-notes" ${tts.filters.includeAuthorNotes ? 'checked' : ''}><span class="sl"></span></span>
+      </div>
+    </div>
+
+    <div class="setting-group">
+      <h4>Site access</h4>
+      <p class="hint">For chapters your own account is entitled to see: paste your session cookie for the site. Stored only on this device/server — never logged, never shared.</p>
+      <div class="field">
+        <label for="cookie-rr">Royal Road session cookie</label>
+        <input type="text" id="cookie-rr" placeholder="session=…" value="${esc(tts.siteCookies.royalroad || '')}" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="cookie-nf">Novel Phoenix session cookie</label>
+        <input type="text" id="cookie-nf" placeholder="PHPSESSID=…" value="${esc(tts.siteCookies.novelphoenix || '')}" spellcheck="false">
+      </div>
+      <p class="hint">We never bypass paywalls, CAPTCHAs, or logins — only content your cookie already unlocks.</p>
+    </div>
+  `;
+
+  // provider selection
+  const selectProvider = (card) => {
+    const p = providerById(card.dataset.provider);
+    if (!p || (p.needsCredentials && !p.available)) return;
+    $$('.provider-card', body).forEach((c) => {
+      const on = c === card;
+      c.classList.toggle('selected', on);
+      c.setAttribute('aria-checked', String(on));
+    });
+    tts.ttsProviderId = p.id;
+    // pick the first voice of that provider
+    const vSel = $(`[data-voice-select][data-provider="${p.id}"]`, body);
+    const vs = voicesFor(p);
+    tts.voice = vs[0] ? { ...vs[0] } : DEFAULT_SETTINGS.voice;
+    if (vSel && vs[0]) vSel.value = vs[0].id;
+  };
+
+  $$('.provider-card', body).forEach((card) => {
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('[data-preview]') || e.target.closest('select')) return;
+      selectProvider(card);
+    });
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        selectProvider(card);
+      }
+    });
+  });
+
+  // voice select
+  $$('[data-voice-select]', body).forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const p = providerById(sel.dataset.provider);
+      const vs = voicesFor(p);
+      const v = vs.find((x) => x.id === sel.value);
+      if (v) {
+        tts.ttsProviderId = p.id;
+        tts.voice = { ...v };
+        $$('.provider-card', body).forEach((c) => {
+          const on = c.dataset.provider === p.id;
+          c.classList.toggle('selected', on);
+          c.setAttribute('aria-checked', String(on));
+        });
+      }
+    });
+  });
+
+  // preview buttons
+  $$('[data-preview]', body).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const p = providerById(btn.dataset.provider);
+      const text = ($('#preview-text', body)?.value || SAMPLE_TEXT).trim() || SAMPLE_TEXT;
+      if (state.previewAudio) {
+        state.previewAudio.pause();
+        state.previewAudio.src = '';
+        state.previewAudio = null;
+      }
+          if (p.id === 'browser-speech') {
+        if (!('speechSynthesis' in window)) {
+          reportError('voice preview', new Error('This browser has no speech synthesis.'));
+          return;
+        }
+        const sel = $(`[data-voice-select][data-provider="${p.id}"]`, body);
+        const voice = state.browserVoices.find((v) => v.name === sel?.value);
+        speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(text);
+        if (voice) u.voice = voice;
+        u.rate = state.settings.baseRate;
+        speechSynthesis.speak(u);
+        flashPreview(btn);
+        return;
+      }
+      try {
+        const res = await fetch('/api/voices/preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ providerId: p.id, voiceId: $('[data-voice-select][data-provider="' + p.id + '"]', body)?.value, text }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => null);
+          throw new ApiError(res.status, data?.error?.code || 'preview', data?.error?.message || 'Preview failed.');
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        state.previewAudio = audio;
+        const release = () => {
+          if (state.previewAudio === audio) state.previewAudio = null;
+          URL.revokeObjectURL(url);
+        };
+        audio.onended = release;
+        audio.onerror = release;
+        await audio.play();
+        flashPreview(btn);
+      } catch (err) {
+        reportError('voice preview', err);
+      }
+    });
+  });
+
+  // Test buttons make a short live request and report provider readiness without
+  // exposing credentials or forcing the user to listen to the result.
+  $$('[data-verify]', body).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const p = providerById(btn.dataset.provider);
+      const voiceId = $(`[data-voice-select][data-provider="${p.id}"]`, body)?.value;
+      const text = ($('#preview-text', body)?.value || SAMPLE_TEXT).trim() || SAMPLE_TEXT;
+      btn.disabled = true;
+      const oldText = btn.textContent;
+      btn.textContent = 'Testing…';
+      try {
+        const result = await api('/api/voices/verify', {
+          method: 'POST',
+          body: { providerId: p.id, voiceId, text },
+        });
+        toastOk(`${p.name} is responding. ${result.elapsedMs} ms · ${result.audioBytes} bytes.`);
+      } catch (err) {
+        reportError('voice provider test', err);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    });
+  });
+
+  // sliders + toggles
+  wireSlider(body, 'set-rate', (v) => { tts.baseRate = v; });
+  wireSlider(body, 'set-expr', (v) => { tts.expressiveness = v; });
+  wireSlider(body, 'set-dlg', (v) => { tts.dialogueShift = v; });
+  wireSlider(body, 'set-pause', (v) => { tts.interChapterPauseMs = v; });
+  wireToggle(body, 'set-dlgv', (v) => { tts.dialogueVoicing = v; });
+  wireToggle(body, 'set-emph', (v) => { tts.emphasisOn = v; });
+  wireToggle(body, 'set-auto', (v) => { tts.autoNext = v; });
+  wireToggle(body, 'set-announce', (v) => { tts.announceNextChapter = v; });
+  wireToggle(body, 'set-notes', (v) => { tts.filters.includeAuthorNotes = v; });
+
+  const cookieRr = $('#cookie-rr', body);
+  const cookieNf = $('#cookie-nf', body);
+  if (cookieRr) cookieRr.addEventListener('input', () => { tts.siteCookies.royalroad = cookieRr.value.trim(); });
+  if (cookieNf) cookieNf.addEventListener('input', () => { tts.siteCookies.novelphoenix = cookieNf.value.trim(); });
+}
+
+function wireSlider(root, id, apply) {
+  const input = $('#' + id, root);
+  if (!input) return;
+  const out = input.parentElement.querySelector('output');
+  const fmt = id === 'set-rate' ? (v) => v.toFixed(2) + '×'
+    : id === 'set-expr' ? (v) => Math.round(v * 100) + '%'
+    : id === 'set-dlg' ? (v) => '+' + v + ' st'
+    : id === 'set-pause' ? (v) => (v / 1000).toFixed(1) + 's'
+    : (v) => v;
+  input.addEventListener('input', () => {
+    const v = Number(input.value);
+    apply(v);
+    if (out) out.textContent = fmt(v);
+  });
+}
+
+function wireToggle(root, id, apply) {
+  const input = $('#' + id, root);
+  if (!input) return;
+  input.addEventListener('change', () => apply(input.checked));
+}
+
+function flashPreview(btn) {
+  btn.classList.add('playing');
+  btn.textContent = '◼';
+  setTimeout(() => {
+    btn.classList.remove('playing');
+    btn.textContent = '▶';
+  }, 1600);
+}
+
+// ---------------------------------------------------------------------------
+// Error drawer
+// ---------------------------------------------------------------------------
+
+function openErrors() {
+  const tpl = $('#tpl-errors-drawer');
+  const frag = tpl.content.cloneNode(true);
+  const drawer = frag.querySelector('.drawer');
+  const backdrop = frag.querySelector('.drawer-backdrop');
+  const list = $('#error-log', drawer);
+  document.body.appendChild(frag);
+  const closeNodes = () => {
+    drawer?.remove();
+    backdrop?.remove();
+  };
+
+  const renderList = () => {
+    list.innerHTML = state.errors.length
+      ? state.errors
+          .map((e, i) => `
+            <li>
+              <div class="e-time">${e.time.toLocaleTimeString()} · ${esc(e.context)}</div>
+              <div class="e-msg">${esc(e.message)}</div>
+              <span class="e-code">${esc(e.code)}${e.retryable ? ' · retryable' : ''}</span>
+              ${e.retryable ? `<button class="e-retry" data-i="${i}">Retry</button>` : ''}
+            </li>`)
+          .join('')
+      : '<p class="hint">No errors recorded. 🎉</p>';
+    $$('.e-retry', list).forEach((b) =>
+      b.addEventListener('click', () => {
+        const entry = state.errors[Number(b.dataset.i)];
+        if (!entry) return;
+        if (entry.context === 'loading story' || entry.context === 'loading more chapters') {
+          closeErrors();
+          findStory(state.storyUrl || '');
+        } else if (entry.context === 'loading chapter') {
+          closeErrors();
+          openChapter(state.chapterUrl, {});
+        }
+      })
+    );
+  };
+
+  $$('[data-close]', drawer).forEach((n) => n.addEventListener('click', closeNodes));
+  if (backdrop) backdrop.addEventListener('click', closeNodes);
+  renderList();
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+boot();
