@@ -42,6 +42,7 @@ const state = {
   // playback
   playing: false,
   paused: false,
+  userPaused: false,
   currentIndex: 0,
   speed: 1,
   stopped: true,
@@ -49,6 +50,7 @@ const state = {
   serverAudio: null,
   serverAudioUrl: null,
   previewAudio: null,
+  previewAudioUrl: null,
   playbackWatchdog: null,
   resumeOffsetMs: 0,
   resumeOffsetIndex: null,
@@ -57,7 +59,20 @@ const state = {
   browserBoundaryIndex: 0,
   pendingSpeech: false,
   pendingAdvance: false,
+  pendingServerAudio: false,
+  chapterTransitionTimer: null,
+  chapterTransitionToken: 0,
+  pendingChapterAdvance: false,
+  pendingChapterFinish: null,
+  wakeLock: null,
+  audioContextHintShown: false,
   mediaSessionReady: false,
+  audioElement: null,
+  audioRecoveryTimer: null,
+  audioRecoveryAttempts: 0,
+  audioSessionPrimed: false,
+  sourceMode: 'royalroad',
+  lastPlayToggleAt: 0,
 };
 
 const SAMPLE_TEXT =
@@ -70,6 +85,7 @@ const DEFAULT_SETTINGS = {
   expressiveness: 0.7,
   dialogueShift: 2,
   dialogueVoicing: true,
+  characterVoices: {},
   emphasisOn: true,
   autoNext: true,
   interChapterPauseMs: 1200,
@@ -91,7 +107,7 @@ class ApiError extends Error {
   }
 }
 
-const LOCAL_DB_NAME = 'voice-reader-cache-v1';
+const LOCAL_DB_NAME = 'voice-reader-cache-v2';
 const LOCAL_DB_VERSION = 1;
 const CHAPTER_CACHE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 let localDbPromise = null;
@@ -211,7 +227,7 @@ async function api(path, opts = {}) {
 
 function chapterCacheKey(url) {
   return localFingerprint([
-    'chapter',
+    'chapter-v2',
     url,
     state.settings?.filters?.includeAuthorNotes,
     state.settings?.filters?.includeComments,
@@ -219,13 +235,14 @@ function chapterCacheKey(url) {
     state.settings?.expressiveness,
     state.settings?.dialogueShift,
     state.settings?.dialogueVoicing,
+    state.settings?.characterVoices,
     state.settings?.emphasisOn,
   ]);
 }
 
 function audioCacheKey(sentence) {
   return localFingerprint([
-    'audio',
+    'audio-v2',
     state.chapter?.url,
     state.chapter?.rawHtmlHash || state.chapter?.fetchedAt,
     sentence.index,
@@ -236,7 +253,7 @@ function audioCacheKey(sentence) {
     state.settings.expressiveness,
     state.settings.dialogueShift,
     state.settings.dialogueVoicing,
-    state.settings.emphasisOn,
+    state.settings.characterVoices,
     state.speed,
   ]);
 }
@@ -448,6 +465,11 @@ function render() {
 // ---------------------------------------------------------------------------
 
 async function boot() {
+  // Installability gives mobile browsers a dedicated media-capable shell and
+  // keeps the reader UI available offline; playback itself still uses the
+  // browser audio session / Media Session APIs.
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+
   // global error nets -> nothing is ever silently dropped
   window.addEventListener('error', (e) => {
     if (e.message) reportError('page', e.error || new Error(e.message));
@@ -460,6 +482,7 @@ async function boot() {
   window.addEventListener('pagehide', () => { void savePositionNow(); });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') void savePositionNow();
+    handleVisibilityChange();
   });
   await loadVoices();
   loadBrowserVoices();
@@ -513,7 +536,13 @@ function loadBrowserVoices() {
   if (!('speechSynthesis' in window)) return;
   const refresh = () => {
     const vs = speechSynthesis.getVoices();
-    if (vs.length) state.browserVoices = vs;
+    if (vs.length) {
+      state.browserVoices = vs;
+      if (state.chapter) {
+        const changed = ensureCharacterVoiceAssignments();
+        if (changed && state.view === 'reader') renderReader();
+      }
+    }
   };
   refresh();
   speechSynthesis.addEventListener?.('voiceschanged', refresh);
@@ -547,6 +576,7 @@ function mergeSettings(s) {
     ...src,
     voice: { ...base.voice, ...(src.voice || {}) },
     filters: { ...base.filters, ...(src.filters || {}) },
+    characterVoices: { ...(src.characterVoices || {}) },
     siteCookies: { ...((src.siteCookies || {})) },
   };
   return out;
@@ -697,6 +727,9 @@ function showHome() {
 function renderHome() {
   renderTopbar();
   const app = $('#app');
+  // Switching source tabs re-renders the home page. Remove only the previous
+  // page so the sticky top bar and its handlers remain intact.
+  app.querySelector('.page')?.remove();
   const story = state.story;
   const page = el(`
     <main class="page">
@@ -705,29 +738,68 @@ function renderHome() {
         <p>Paste a Royal Road or Novel Phoenix link. Pick a chapter (or two), and listen — questions rise, dialogue shifts, whispers trail off.</p>
       </section>
       <div class="card url-card">
-        <div class="url-row">
-          <input id="url-input" type="text" spellcheck="false"
-                 placeholder="https://www.royalroad.com/fiction/…  or  https://novelphoenix.com/novel/…"
-                 value="${esc(state.storyUrl || '')}" />
-          <button class="btn btn-primary" id="btn-find">Find chapters</button>
+        <div class="source-tabs" role="tablist" aria-label="Choose a source">
+          <button class="source-tab ${state.sourceMode === 'royalroad' ? 'active' : ''}" data-source-mode="royalroad" role="tab" aria-selected="${state.sourceMode === 'royalroad'}">📘 Royal Road</button>
+          <button class="source-tab ${state.sourceMode === 'novelphoenix' ? 'active' : ''}" data-source-mode="novelphoenix" role="tab" aria-selected="${state.sourceMode === 'novelphoenix'}">📗 Novel Phoenix</button>
+          <button class="source-tab ${state.sourceMode === 'pdf' ? 'active' : ''}" data-source-mode="pdf" role="tab" aria-selected="${state.sourceMode === 'pdf'}">📄 Upload PDF</button>
         </div>
-        <div class="samples">
-          <button class="sample-chip" data-url="https://www.royalroad.com/fiction/106438/magical-girl-mechanical-heart">Royal Road · Magical Girl Mechanical Heart</button>
-          <button class="sample-chip" data-url="https://novelphoenix.com/novel/absolute-regression">Novel Phoenix · Absolute Regression</button>
-        </div>
+        ${state.sourceMode !== 'pdf' ? `
+          <div class="url-row">
+            <input id="url-input" type="text" spellcheck="false"
+                   placeholder="${state.sourceMode === 'royalroad' ? 'https://www.royalroad.com/fiction/…' : 'https://novelphoenix.com/novel/…'}"
+                   value="${esc(state.storyUrl || '')}" />
+            <button class="btn btn-primary" id="btn-find">Find chapters</button>
+          </div>
+          <div class="samples">
+            ${state.sourceMode === 'royalroad' ? '<button class="sample-chip" data-url="https://www.royalroad.com/fiction/106438/magical-girl-mechanical-heart">Royal Road · Magical Girl Mechanical Heart</button>' : ''}
+            ${state.sourceMode === 'novelphoenix' ? '<button class="sample-chip" data-url="https://novelphoenix.com/novel/absolute-regression">Novel Phoenix · Absolute Regression</button>' : ''}
+          </div>` : `
+          <div class="pdf-upload-panel">
+            <label class="upload-drop" for="pdf-input">
+              <span class="upload-icon">📚</span>
+              <strong>Choose a book PDF</strong>
+              <span id="pdf-file-name">The reader skips the cover, contents, and front matter automatically.</span>
+            </label>
+            <input id="pdf-input" type="file" accept="application/pdf,.pdf" hidden />
+            <div class="pdf-actions">
+              <button class="btn btn-green" id="btn-import-pdf" disabled>Start at chapter one</button>
+              <span class="hint">Text PDFs up to 16 MB · scanned image PDFs need OCR first</span>
+            </div>
+          </div>`}
         <div id="story-area"></div>
       </div>
     </main>`);
 
   app.appendChild(page);
 
-  $('#btn-find', app).addEventListener('click', () => findStory($('#url-input', app).value.trim()));
-  $('#url-input', app).addEventListener('keydown', (e) => {
+  $$('[data-source-mode]', app).forEach((tab) => tab.addEventListener('click', () => {
+    state.sourceMode = tab.dataset.sourceMode;
+    state.story = null;
+    state.storyUrl = null;
+    renderHome();
+  }));
+  const findButton = $('#btn-find', app);
+  const urlInput = $('#url-input', app);
+  if (findButton && urlInput) findButton.addEventListener('click', () => findStory(urlInput.value.trim()));
+  if (urlInput) urlInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') findStory(e.target.value.trim());
   });
-  $$('.sample-chip', app).forEach((c) =>
-    c.addEventListener('click', () => findStory(c.dataset.url))
-  );
+  $$('.sample-chip', app).forEach((c) => c.addEventListener('click', () => findStory(c.dataset.url)));
+
+  const pdfInput = $('#pdf-input', app);
+  const pdfButton = $('#btn-import-pdf', app);
+  const pdfName = $('#pdf-file-name', app);
+  if (pdfInput && pdfButton) {
+    pdfInput.addEventListener('change', () => {
+      const file = pdfInput.files?.[0];
+      pdfButton.disabled = !file;
+      if (pdfName) pdfName.textContent = file ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MB` : 'The reader skips the cover, contents, and front matter automatically.';
+    });
+    pdfButton.addEventListener('click', () => {
+      const file = pdfInput.files?.[0];
+      if (file) void importPdf(file, pdfButton);
+    });
+  }
 
   if (story) renderStoryArea($('#story-area', app));
 }
@@ -771,9 +843,73 @@ function isChapterLike(url) {
   return /\/chapter\/\d+/.test(url) || /\/chapter-\d+/.test(url);
 }
 
+function pdfCacheKey(file) {
+  return localFingerprint([
+    'pdf-v1', file.name, file.size, file.lastModified,
+    state.settings?.baseRate, state.settings?.expressiveness,
+    state.settings?.dialogueShift, state.settings?.dialogueVoicing,
+    state.settings?.emphasisOn, JSON.stringify(state.settings?.characterVoices || {}),
+  ]);
+}
+
+async function importPdf(file, button) {
+  if (file.type && file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+    reportError('PDF import', new ApiError(400, 'bad_pdf', 'Please choose a PDF file.', false));
+    return;
+  }
+  if (file.size > 16 * 1024 * 1024) {
+    reportError('PDF import', new ApiError(413, 'payload_too_large', 'That PDF is larger than 16 MB. Choose a smaller text PDF.', false));
+    return;
+  }
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  button.textContent = 'Finding chapter one…';
+  const key = pdfCacheKey(file);
+  try {
+    let result = await localCacheGet('chapters', key, 0);
+    if (!result) {      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('The PDF could not be read from this device.'));
+        reader.readAsDataURL(file);
+      });
+      const encoded = String(dataUrl).split(',')[1] || '';
+      result = await api('/api/pdf', { method: 'POST', body: { filename: file.name, pdfBase64: encoded, settings: state.settings } });
+      void localCachePut('chapters', key, result, 10);
+    } else {
+      announce('Loaded the imported PDF from this device.');
+    }
+    const chapter = result.chapter;
+    if (!chapter?.sentences?.length) throw new ApiError(422, 'empty_content', 'No readable chapter text was found in that PDF.', false);
+    stopPlayback();
+    state.sourceMode = 'pdf';
+    state.storyUrl = null;
+    state.story = { url: chapter.url, site: 'pdf', title: chapter.storyTitle, author: chapter.author, chapters: [], totalChapters: null, page: 1, hasMore: false, nextPageUrl: null };
+    state.chapter = chapter;
+    state.chapterUrl = chapter.url;
+    state.currentIndex = 0;
+    state.resumeOffsetMs = 0;
+    state.resumeOffsetIndex = null;
+    state._resumeHandled = true;
+    ensureCharacterVoiceAssignments();
+    state.view = 'reader';
+    render();
+    window.scrollTo(0, 0);
+    highlightSentence(0, true);
+    toastOk(`Ready at the first word of ${result.firstChapter || 'the first chapter'}.`);
+  } catch (err) {
+    reportError('PDF import', err);
+  } finally {
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+    button.textContent = 'Start at chapter one';
+  }
+}
+
 function storyKeyFor(url) {
   try {
     const u = new URL(url);
+    if (u.protocol === 'pdf:') return `pdf:${u.hostname}`;
     if (u.hostname.includes('royalroad')) {
       const m = /\/fiction\/(\d+)/.exec(u.pathname);
       return m ? `royalroad:fiction/${m[1]}` : `royalroad:${u.hostname}`;
@@ -900,12 +1036,12 @@ async function openChapter(url, opts = {}) {
     const data = await fetchChapterData(url);
     state.chapter = data.chapter;
     state.chapterUrl = data.chapter.url;
+    ensureCharacterVoiceAssignments();
     if (!state.story) {
       state.story = { url: storyKeyFor(data.chapter.url), title: data.chapter.storyTitle, site: data.chapter.site, chapters: [] };
     }
       const sentenceCount = data.chapter.sentences?.length || 0;
-    if (!sentenceCount) throw new ApiError(422, 'empty_content', 'This chapter has no readable text.', false);
-    const explicitIndex = typeof opts.fromIndex === 'number';
+    if (!sentenceCount) throw new ApiError(422, 'empty_content', 'This chapter has no readable text.', false);      const explicitIndex = typeof opts.fromIndex === 'number';
     state.currentIndex = explicitIndex ? Math.max(0, Math.min(opts.fromIndex, sentenceCount - 1)) : 0;
     state.resumeOffsetMs = 0;
     state.resumeOffsetIndex = null;
@@ -943,6 +1079,7 @@ function renderReader() {
   const total = sentences.length;
   const key = storyKeyFor(ch.url);
   const pos = state.positions[key];
+  const speakers = [...new Set(sentences.map((s) => s.speakerId).filter(Boolean))];
 
   // group sentences by block
   const blocksByIndex = new Map();
@@ -1003,6 +1140,10 @@ function renderReader() {
       <span class="seek-time" id="seek-duration">--:--</span>
     </div>
     <div class="sentence-block">${body.join('\n')}</div>
+    ${speakers.length ? `<section class="character-voices card" aria-label="Character voice assignments">
+      <div class="character-voices-head"><strong>Character voices</strong><span>Assignments stay fixed for this story.</span></div>
+      <div class="character-voice-list">${speakers.map((id) => characterVoiceRow(id)).join('')}</div>
+    </section>` : ''}
     ${pos ? `<div class="chapter-divider">🎧 You were here before — jumped back to sentence ${pos.sentenceIndex + 1}.</div>` : ''}
   `;
 
@@ -1010,6 +1151,9 @@ function renderReader() {
   const bNext = $('#btn-next-ch', holder);
   if (bNext) bNext.addEventListener('click', () => openChapter(ch.nextChapterUrl, {}));
   $('#btn-play', holder).addEventListener('click', togglePlay);
+  $$('.character-voice-select', holder).forEach((sel) => sel.addEventListener('change', () => {
+    assignCharacterVoice(sel.dataset.speaker, sel.value);
+  }));
   $('#btn-prev', holder).addEventListener('click', () => { stopPlayback(); goTo(state.currentIndex - 1); });
   $('#btn-next', holder).addEventListener('click', () => { stopPlayback(); goTo(state.currentIndex + 1); });
   $('#rate-down', holder).addEventListener('click', () => setSpeed(state.speed - 0.1));
@@ -1094,11 +1238,141 @@ function sentenceSpan(s) {
   return `<span class="sentence ${s.dialogue ? 'dlg' : ''}${s.emphasis ? ' emph' : ''}" data-i="${s.index}" role="button" tabindex="0" aria-label="Sentence ${s.index + 1}: ${esc(s.text)}">${esc(s.text)}</span>`;
 }
 
+function characterVoiceRow(speakerId) {
+  const voices = voicesFor(providerById(state.settings.ttsProviderId) || { id: state.settings.ttsProviderId, voices: [] });
+  const mapped = state.settings.characterVoices?.[speakerId];
+  const assigned = mapped && (!mapped.providerId || mapped.providerId === state.settings.ttsProviderId)
+    ? mapped.id
+    : (voices.some((v) => v.id === state.settings.voice.id) ? state.settings.voice.id : voices[0]?.id);
+  const options = voices.length
+    ? voices.map((v) => `<option value="${esc(v.id)}" ${v.id === assigned ? 'selected' : ''}>${esc(v.name)}</option>`).join('')
+    : `<option value="${esc(assigned)}" selected>${esc(state.settings.voice.name || 'Current voice')}</option>`;
+  return `<label class="character-voice-row"><span>${esc(speakerLabel(speakerId))}</span><select class="character-voice-select" data-speaker="${esc(speakerId)}" aria-label="Voice for ${esc(speakerLabel(speakerId))}">${options}</select></label>`;
+}
+
+function assignCharacterVoice(speakerId, voiceId) {
+  const provider = providerById(state.settings.ttsProviderId);
+  const voice = voicesFor(provider || { id: state.settings.ttsProviderId, voices: [] }).find((v) => v.id === voiceId);
+  if (!voice) return;
+  state.settings.characterVoices[speakerId] = { ...voice };
+  persistSettings();
+  if (state.user) saveSettings().catch(() => {});
+  // New mapping must take effect on the next sentence; invalidate no data by
+  // key because the mapping is already part of the audio cache fingerprint.
+  announce(`${speakerLabel(speakerId)} will use ${voice.name}.`);
+}
+
+function voiceForSentence(sentence) {
+  const mapped = sentence?.speakerId ? state.settings.characterVoices?.[sentence.speakerId] : null;
+  if (mapped && (!mapped.providerId || mapped.providerId === state.settings.ttsProviderId)) return mapped;
+  return state.settings.voice;
+}
+
+function browserVoiceForSentence(sentence) {
+  const selected = voiceForSentence(sentence);
+  const exact = state.browserVoices.find((voice) => voice.name === selected.id);
+  if (exact) return exact;
+  // Browser voice lists can arrive asynchronously or change after an OS
+  // update. A deterministic language fallback is safer than letting the
+  // platform choose a different default on every sentence.
+  const language = selected.languageCode || 'en-US';
+  return state.browserVoices.find((voice) => voice.lang === language)
+    || state.browserVoices.find((voice) => voice.lang?.split('-')[0] === language.split('-')[0])
+    || state.browserVoices[0]
+    || null;
+}
+
+function acquireWakeLock() {
+  if (!('wakeLock' in navigator) || state.wakeLock || !state.playing || state.paused) return;
+  navigator.wakeLock.request('screen').then((lock) => {
+    state.wakeLock = lock;
+    lock.addEventListener('release', () => {
+      if (state.wakeLock === lock) state.wakeLock = null;
+    });
+  }).catch(() => {
+    // Wake Lock is optional; real audio should still continue in the background.
+  });
+}
+
+function releaseWakeLock() {
+  const lock = state.wakeLock;
+  state.wakeLock = null;
+  if (lock) void lock.release().catch(() => {});
+}
+
+async function reacquireWakeLock() {
+  if (document.visibilityState === 'visible' && state.playing && !state.paused) acquireWakeLock();
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    void reacquireWakeLock();
+    // Some mobile speech engines silently pause after tab suspension. Never
+    // override an explicit user pause, but repair an accidental interruption.
+    if (state.playing && !state.paused && state.settings.ttsProviderId === 'browser-speech' && 'speechSynthesis' in window) {
+      if (!speechSynthesis.speaking && !state.pendingAdvance) {
+        // Mobile Web Speech implementations can be canceled while hidden.
+        // Resume from the last boundary instead of replaying the whole line.
+        state.pendingSpeech = false;
+        state.resumeOffsetMs = state.browserOffsetMs || 0;
+        state.resumeOffsetIndex = state.currentIndex;
+        speakSentence(state.currentIndex);
+      } else if (speechSynthesis.paused) speechSynthesis.resume();
+    }
+  }
+}
+
 function currentVoiceName() {
   const p = providerById(state.settings.ttsProviderId);
   const v = state.settings.voice;
   if (v && v.name && v.name !== 'Default') return v.name.split(' · ')[0];
   return p ? p.name.split('(')[0].trim() : 'Browser voice';
+}
+
+function detectedSpeakers() {
+  const seen = new Set();
+  return (state.chapter?.sentences || [])
+    .map((s) => s.speakerId)
+    .filter((id) => id && !String(id).startsWith('dialogue-block-') && !seen.has(id) && seen.add(id));
+}
+
+function stableVoiceIndex(key, length) {
+  let hash = 2166136261;
+  for (const ch of String(key)) {
+    hash ^= ch.charCodeAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+  return length ? (hash >>> 0) % length : 0;
+}
+
+function ensureCharacterVoiceAssignments() {
+  const provider = providerById(state.settings.ttsProviderId);
+  const voices = voicesFor(provider || { id: state.settings.ttsProviderId, voices: [] })
+    .slice().sort((a, b) => a.id.localeCompare(b.id));
+  if (!voices.length) return false;
+  let changed = false;
+  // Persist an assignment the first time a speaker is recognized. Sorting the
+  // list before hashing means OS/browser voice enumeration order can never
+  // make a character jump to a different voice between sessions.
+  for (const speakerId of detectedSpeakers()) {
+    const mapped = state.settings.characterVoices?.[speakerId];
+    if (mapped && mapped.providerId === state.settings.ttsProviderId && voices.some((voice) => voice.id === mapped.id)) continue;
+    const voice = voices[stableVoiceIndex(speakerId, voices.length)];
+    if (voice) {
+      state.settings.characterVoices[speakerId] = { ...voice };
+      changed = true;
+    }
+  }
+  if (changed) {
+    persistSettings();
+    if (state.user) void saveSettings().catch(() => {});
+  }
+  return changed;
+}
+
+function speakerLabel(id) {
+  return String(id).replace(/^dialogue-block-/, 'Unattributed dialogue · ').replace(/-/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 function highlightSentence(i, scroll = false) {
@@ -1123,7 +1397,14 @@ function updateProgress() {
 
 function goTo(i) {
   const total = state.chapter?.sentences?.length || 0;
-  state.currentIndex = Math.max(0, Math.min(i, total - 1));
+  const next = Math.max(0, Math.min(i, total - 1));
+  if (next !== state.currentIndex) {
+    state.resumeOffsetMs = 0;
+    state.resumeOffsetIndex = null;
+    state.browserOffsetMs = 0;
+    state.audioOffsetMs = 0;
+  }
+  state.currentIndex = next;
   highlightSentence(state.currentIndex, true);
 }
 
@@ -1133,13 +1414,15 @@ function setSpeed(v) {
     const val = $(selector);
     if (val) val.textContent = state.speed.toFixed(1) + '×';
   });
-  if (state.playing) {
+  if (state.playing && !state.paused) {
     if (state.settings.ttsProviderId === 'browser-speech') {
       // restart current sentence at the new speed
       const idx = state.currentIndex;
       stopPlayback();
       state.playing = true;
       state.stopped = false;
+      state.paused = false;
+      acquireWakeLock();
       updatePlayBtn();
       updateMediaSession();
       speakSentence(idx);
@@ -1155,6 +1438,11 @@ function setSpeed(v) {
 // ---------------------------------------------------------------------------
 
 function togglePlay() {
+  // Mobile browsers can deliver a second click after a touchend. Ignore only
+  // that immediate duplicate; real later taps still work normally.
+  const now = Date.now();
+  if (now - state.lastPlayToggleAt < 280) return;
+  state.lastPlayToggleAt = now;
   const btn = $('#btn-play');
   if (state.playing && !state.paused) {
     pausePlayback();
@@ -1165,7 +1453,6 @@ function togglePlay() {
     return;
   }
   startPlayback(state.currentIndex);
-  if (btn) btn.textContent = '❚❚';
 }
 
 function startPlayback(fromIndex = state.currentIndex) {
@@ -1175,11 +1462,16 @@ function startPlayback(fromIndex = state.currentIndex) {
   }
   state.stopped = false;
   state.paused = false;
+  state.userPaused = false;
   state.playing = true;
+  state.pendingServerAudio = false;
+  state.pendingChapterAdvance = false;
   state.currentIndex = fromIndex;
   state.audioOffsetMs = state.resumeOffsetIndex === fromIndex ? state.resumeOffsetMs : 0;
+  if (state.settings.ttsProviderId !== 'browser-speech') primeAudioSession();
   updatePlayBtn();
   updateMediaSession();
+  acquireWakeLock();
   speakSentence(fromIndex);
 }
 
@@ -1199,13 +1491,25 @@ function updatePlayBtn() {
 
 function pausePlayback() {
   if (state.playbackWatchdog) { clearTimeout(state.playbackWatchdog); state.playbackWatchdog = null; }
+  // Pause is an intent, not merely an audio-element event. This matters while
+  // a sentence is being fetched/synthesized and prevents a late play() call.
+  state.paused = true;
+  state.userPaused = true;
   if (state.settings.ttsProviderId === 'browser-speech') {
     if (!('speechSynthesis' in window)) {
       reportError('playback', new Error('Speech is not supported in this browser. Choose a server voice or use the text view.'));
       return;
     }
-    speechSynthesis.pause();
-    state.paused = true;
+    // Cancel and replay from the last boundary on resume. Mobile Web Speech
+    // implementations often lose a paused utterance when the screen locks;
+    // cancellation avoids a stuck queue and preserves the exact offset.
+    state.resumeOffsetMs = state.browserOffsetMs || state.resumeOffsetMs || 0;
+    state.resumeOffsetIndex = state.currentIndex;
+    // Invalidate delayed gaps and callbacks from the canceled utterance. This
+    // prevents a pause followed quickly by resume from starting two voices.
+    state.speakToken++;
+    speechSynthesis.cancel();
+    state.pendingSpeech = true;
     updatePlayBtn();
     updateMediaSession();
     savePositionNow();
@@ -1213,7 +1517,6 @@ function pausePlayback() {
   }
   if (state.serverAudio) {
     state.serverAudio.pause();
-    state.paused = true;
     updatePlayBtn();
     updateMediaSession();
     savePositionNow();
@@ -1228,6 +1531,20 @@ function pausePlayback() {
 }
 
 function resumePlayback() {
+  state.userPaused = false;
+  // A chapter transition is one operation, regardless of provider. Resuming
+  // here continues the pending fetch/announcement rather than restarting the
+  // end-of-chapter flow and potentially loading the next chapter twice.
+  if (state.pendingChapterAdvance && state.pendingChapterFinish) {
+    const finish = state.pendingChapterFinish;
+    state.pendingChapterAdvance = false;
+    state.pendingChapterFinish = null;
+    state.paused = false;
+    updatePlayBtn();
+    updateMediaSession();
+    void finish();
+    return;
+  }
   if (state.settings.ttsProviderId === 'browser-speech') {
     if (!('speechSynthesis' in window)) return;
     state.paused = false;
@@ -1256,6 +1573,19 @@ function resumePlayback() {
       updatePlayBtn();
       reportError('audio playback', new Error(`Audio could not resume. Tap play again or choose the browser voice. ${err.message || ''}`.trim()));
     });
+  } else if (state.pendingServerAudio) {
+    // The original request is still in flight. Let it finish and start the
+    // audio once; restarting here used to create duplicate TTS requests and
+    // made the player appear to pause or jump on slower phones.
+    state.paused = false;
+    updatePlayBtn();
+    updateMediaSession();
+    announce('Resuming when this sentence is ready.');
+  } else if (state.pendingChapterAdvance) {
+    state.pendingChapterAdvance = false;
+    state.paused = false;
+    updatePlayBtn();
+    void handleChapterEnd();
   }
 }
 
@@ -1263,14 +1593,24 @@ function stopPlayback() {
   state.stopped = true;
   if (state.playbackWatchdog) { clearTimeout(state.playbackWatchdog); state.playbackWatchdog = null; }
   state.paused = false;
+  state.userPaused = false;
   state.playing = false;
   state.pendingSpeech = false;
   state.pendingAdvance = false;
+  state.pendingServerAudio = false;
+  state.pendingChapterAdvance = false;
+  state.pendingChapterFinish = null;
+  state.chapterTransitionToken++;
+  if (state.chapterTransitionTimer) {
+    clearTimeout(state.chapterTransitionTimer);
+    state.chapterTransitionTimer = null;
+  }
   state.speakToken++;
   if ('speechSynthesis' in window) speechSynthesis.cancel();
   disposeServerAudio();
   state.audioOffsetMs = 0;
   state.browserOffsetMs = 0;
+  releaseWakeLock();
   updatePlayBtn();
   updateMediaSession();
 }
@@ -1335,9 +1675,10 @@ function speakBrowser(s) {
       updateSeekUi(ratio, 1);
       savePositionDebounced();
     };
-    const voice = state.browserVoices.find((v) => v.name === tts.voice.id);
+    const selectedVoice = voiceForSentence(s);
+    const voice = browserVoiceForSentence(s);
     if (voice) u.voice = voice;
-    u.lang = (voice?.lang || tts.voice.languageCode || 'en-US');
+    u.lang = (voice?.lang || selectedVoice.languageCode || 'en-US');
     u.rate = speechRate;
     if (resumeRatio > 0) {
       state.resumeOffsetMs = 0;
@@ -1382,6 +1723,7 @@ function speakBrowser(s) {
       stopPlayback();
     };
     speechSynthesis.speak(u);
+    acquireWakeLock();
 
     // Watchdog: if the engine never reports an end (external cancel, dead
     // audio backend, silent drop), make sure playback still advances instead
@@ -1407,7 +1749,53 @@ function estimateSpeakMs(text, rate) {
 
 // --- server TTS audio engine ----------------------------------------------
 
+function primeAudioSession() {
+  if (state.audioSessionPrimed || state.settings.ttsProviderId === 'browser-speech') return;
+  const audio = getPersistentAudio();
+  // A play call made directly inside the user's tap unlocks the media session
+  // on iOS/Android. The later network/TTS response can then replace the source
+  // without being rejected as an autoplay attempt.
+  audio.muted = true;
+  const playPromise = audio.play();
+  if (playPromise && typeof playPromise.then === 'function') {
+    playPromise.then(() => {
+      // The TTS request may finish before this unlock promise. Never pause the
+      // real narration that has since claimed this element.
+      if (state.serverAudio !== audio) {
+        audio.pause();
+        audio.currentTime = 0;
+      }
+      audio.muted = false;
+      state.audioSessionPrimed = true;
+    }).catch(() => {
+      audio.muted = false;
+    });
+  }
+}
+
+function getPersistentAudio() {
+  if (state.audioElement && document.body.contains(state.audioElement)) return state.audioElement;
+  const audio = document.createElement('audio');
+  audio.preload = 'auto';
+  audio.setAttribute('playsinline', '');
+  audio.setAttribute('controlslist', 'nodownload noplaybackrate');
+  audio.setAttribute('aria-hidden', 'true');
+  audio.style.position = 'fixed';
+  audio.style.width = '1px';
+  audio.style.height = '1px';
+  audio.style.opacity = '0.01';
+  audio.style.pointerEvents = 'none';
+  document.body.appendChild(audio);
+  state.audioElement = audio;
+  return audio;
+}
+
 function disposeServerAudio() {
+  if (state.audioRecoveryTimer) {
+    clearTimeout(state.audioRecoveryTimer);
+    state.audioRecoveryTimer = null;
+  }
+  state.audioRecoveryAttempts = 0;
   const audio = state.serverAudio;
   if (audio) {
     audio.onloadedmetadata = null;
@@ -1429,6 +1817,7 @@ function disposeServerAudio() {
 
 async function speakServerAudio(s) {
   const token = ++state.speakToken;
+  state.pendingServerAudio = true;
   disposeServerAudio();
   try {
     const key = audioCacheKey(s);
@@ -1458,9 +1847,13 @@ async function speakServerAudio(s) {
       announce('Playing cached audio.');
     }
     if (state.stopped || token !== state.speakToken) return;
+    state.pendingServerAudio = false;
     const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
-    audio.preload = 'auto';
+    // Keep one real audio element mounted in the document. Reusing it is more
+    // reliable on iOS/Android background audio sessions than creating a new
+    // detached element for every sentence.
+    const audio = getPersistentAudio();
+    audio.src = url;
     audio.playbackRate = state.speed;
     state.serverAudio = audio;
     state.serverAudioUrl = url;
@@ -1479,22 +1872,55 @@ async function speakServerAudio(s) {
       updateMediaSession();
     };
     audio.onplay = () => {
+      state.audioRecoveryAttempts = 0;
+      if (state.audioRecoveryTimer) {
+        clearTimeout(state.audioRecoveryTimer);
+        state.audioRecoveryTimer = null;
+      }
       state.paused = false;
+      state.pendingServerAudio = false;
+      acquireWakeLock();
       updatePlayBtn();
       updateMediaSession();
     };
     audio.onpause = () => {
-      if (!state.stopped && !audio.ended) {
+      if (state.stopped || audio.ended || state.userPaused || state.serverAudio !== audio) return;
+      // A phone call, Bluetooth route change, or another app can interrupt
+      // media without being a user pause. Recover a few times, then show a
+      // truthful paused state instead of creating an endless play/pause loop.
+      updatePlayBtn();
+      updateMediaSession();
+      if (state.audioRecoveryAttempts >= 3) {
         state.paused = true;
         updatePlayBtn();
-        updateMediaSession();
+        announce('Playback was interrupted. Tap Play to continue.');
+        return;
       }
+      const delay = 350 * (state.audioRecoveryAttempts + 1);
+      state.audioRecoveryAttempts += 1;
+      state.audioRecoveryTimer = setTimeout(() => {
+        state.audioRecoveryTimer = null;
+        if (state.stopped || state.userPaused || state.serverAudio !== audio || audio.ended) return;
+        audio.play().then(() => {
+          state.audioRecoveryAttempts = 0;
+          state.paused = false;
+          updatePlayBtn();
+          updateMediaSession();
+        }).catch(() => {
+          if (state.audioRecoveryAttempts >= 3) {
+            state.paused = true;
+            updatePlayBtn();
+            updateMediaSession();
+          }
+        });
+      }, delay);
     };
     audio.onended = () => {
       if (state.stopped || token !== state.speakToken || state.serverAudio !== audio) return;
       state.audioOffsetMs = 0;
       // Release the completed node before starting the next sentence.
       disposeServerAudio();
+      releaseWakeLock();
       nextSentenceAuto();
     };
     audio.onerror = () => {
@@ -1502,16 +1928,24 @@ async function speakServerAudio(s) {
       reportError('audio playback', new Error('Could not play the synthesized audio. Try the browser voice or retry this sentence.'));
       stopPlayback();
     };
-    if (state.paused) {
+    if (state.paused || state.userPaused) {
+      // Keep this flag until the user resumes. The audio element already
+      // exists, so resumePlayback can call play() without another TTS request.
+      state.pendingServerAudio = true;
       updatePlayBtn();
       updateMediaSession();
       return;
     }
     await audio.play();
+    state.paused = false;
+    state.pendingServerAudio = false;
+    updatePlayBtn();
+    updateMediaSession();
   } catch (err) {
     if (state.stopped || token !== state.speakToken) return;
     reportError('synthesizing audio', err);
     // Do not leave the player looking active after a provider/autoplay failure.
+    state.pendingServerAudio = false;
     stopPlayback();
     toast('Audio could not start. Tap Play again or choose Browser voice in Settings.', 'warn');
   }
@@ -1555,8 +1989,18 @@ async function handleChapterEnd() {
 
   const announce = tts.announceNextChapter ? chapterLabel(ch.nextChapterUrl) : null;
   const pauseMs = tts.interChapterPauseMs;
+  const transitionToken = ++state.chapterTransitionToken;
+  // Treat the whole chapter boundary (announcement + pause + fetch) as one
+  // resumable operation. Cancelling Web Speech on a phone lock must not replay
+  // the last sentence or silently skip the next chapter.
+  state.pendingChapterAdvance = true;
 
   const finish = async () => {
+    if (state.stopped || state.paused || !state.playing || transitionToken !== state.chapterTransitionToken) {
+      state.pendingChapterAdvance = true;
+      return;
+    }
+    state.pendingChapterAdvance = false;
     try {
       const data = await fetchChapterData(ch.nextChapterUrl);
       if (state.stopped) return;
@@ -1573,16 +2017,26 @@ async function handleChapterEnd() {
       toast(`Auto-next failed: ${err.message}`, 'warn');
     }
   };
+  state.pendingChapterFinish = finish;
 
   if (announce && state.settings.ttsProviderId === 'browser-speech' && 'speechSynthesis' in window) {
     const u = new SpeechSynthesisUtterance(announce);
     u.rate = state.speed * 0.9;
-    const voice = state.browserVoices.find((v) => v.name === state.settings.voice.id);
+    const voice = browserVoiceForSentence({ speakerId: null });
     if (voice) u.voice = voice;
-    u.onend = () => setTimeout(finish, pauseMs);
+    u.lang = voice?.lang || state.settings.voice.languageCode || 'en-US';
+    u.onend = () => {
+      state.chapterTransitionTimer = setTimeout(() => {
+        state.chapterTransitionTimer = null;
+        void finish();
+      }, pauseMs);
+    };
     speechSynthesis.speak(u);
   } else {
-    setTimeout(finish, pauseMs);
+    state.chapterTransitionTimer = setTimeout(() => {
+      state.chapterTransitionTimer = null;
+      void finish();
+    }, pauseMs);
   }
 }
 
@@ -1728,7 +2182,7 @@ function buildSettingsBody(body) {
               <button class="preview-btn" data-preview data-provider="${p.id}" title="Play a real voice preview" aria-label="Play a real preview of ${esc(p.name)} voice" ${p.needsCredentials && !p.available ? 'disabled' : ''}>▶</button>
               ${!p.clientSide ? `<button class="verify-btn" data-verify data-provider="${p.id}" title="Test this provider" aria-label="Test ${esc(p.name)} provider" ${p.needsCredentials && !p.available ? 'disabled' : ''}>Test</button>` : ''}
             </div>
-            ${p.needsCredentials && !p.available ? `<p class="hint">Set ${esc(p.credentialHint || 'the provider credentials')} in Render’s Environment settings to unlock ${esc(p.name)} voices.</p>` : p.needsCredentials ? '<p class="hint">Credentials are present. Use Preview or Test to make a live provider request.</p>' : ''}
+            ${p.needsCredentials && !p.available ? `<p class="hint">Set ${esc(p.credentialHint || 'the provider credentials')} in Render’s Environment settings to unlock ${esc(p.name)} voices.</p>` : p.needsCredentials ? '<p class="hint">Credentials are present. Use Preview or Test to make a live provider request.</p>' : p.clientSide ? '<p class="hint">Works without a key. Some phones may pause on lock screen; use a cloud voice for dependable background playback.</p>' : ''}
           </div>
         </div>`;
     })
@@ -1866,18 +2320,13 @@ function buildSettingsBody(body) {
     btn.addEventListener('click', async () => {
       const p = providerById(btn.dataset.provider);
       const text = ($('#preview-text', body)?.value || SAMPLE_TEXT).trim() || SAMPLE_TEXT;
-      if (state.previewAudio) {
-        state.previewAudio.pause();
-        state.previewAudio.src = '';
-        state.previewAudio = null;
-      }
-          if (p.id === 'browser-speech') {
+      stopVoicePreview();
+      if (p.id === 'browser-speech') {
         if (!('speechSynthesis' in window)) {
           reportError('voice preview', new Error('This browser has no speech synthesis.'));
           return;
         }
-        const sel = $(`[data-voice-select][data-provider="${p.id}"]`, body);
-        const voice = state.browserVoices.find((v) => v.name === sel?.value);
+        const voice = browserVoiceForSentence({ speakerId: null });
         speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(text);
         if (voice) u.voice = voice;
@@ -1900,8 +2349,12 @@ function buildSettingsBody(body) {
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
         state.previewAudio = audio;
+        state.previewAudioUrl = url;
         const release = () => {
-          if (state.previewAudio === audio) state.previewAudio = null;
+          if (state.previewAudio === audio) {
+            state.previewAudio = null;
+            state.previewAudioUrl = null;
+          }
           URL.revokeObjectURL(url);
         };
         audio.onended = release;
@@ -1976,6 +2429,18 @@ function wireToggle(root, id, apply) {
   const input = $('#' + id, root);
   if (!input) return;
   input.addEventListener('change', () => apply(input.checked));
+}
+
+function stopVoicePreview() {
+  if (state.previewAudio) {
+    state.previewAudio.pause();
+    state.previewAudio.removeAttribute('src');
+    state.previewAudio = null;
+  }
+  if (state.previewAudioUrl) {
+    URL.revokeObjectURL(state.previewAudioUrl);
+    state.previewAudioUrl = null;
+  }
 }
 
 function flashPreview(btn) {

@@ -34,6 +34,7 @@ import {
   type ReaderSettings,
 } from '@voice-reader/core';
 import { AuthStore } from './auth.js';
+import { extractPdfChapter } from './pdf.js';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -55,14 +56,41 @@ export class ApiError extends Error {
 // ---------------------------------------------------------------------------
 
 const MAX_BODY = 2 * 1024 * 1024;
+const MAX_PDF_FILE = 16 * 1024 * 1024;
+// Base64 adds roughly one third, plus a small JSON envelope.
+const MAX_PDF_BODY = Math.ceil(MAX_PDF_FILE * 4 / 3) + 64 * 1024;
 
-function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+function readRawBody(req: IncomingMessage, maxBytes = MAX_BODY): Promise<Buffer> {
   return new Promise((resolveBody, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
+    let rejected = false;
     req.on('data', (c: Buffer) => {
+      if (rejected) return;
+      size += c.length;
+      if (size > maxBytes) {
+        rejected = true;
+        reject(new ApiError(413, 'payload_too_large', `Upload is too large. The limit is ${Math.round(maxBytes / 1024 / 1024)} MB.`));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => { if (!rejected) resolveBody(Buffer.concat(chunks)); });
+    req.on('error', (err) => { if (!rejected) reject(err); });
+  });
+}
+
+function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolveBody, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let rejected = false;
+    req.on('data', (c: Buffer) => {
+      if (rejected) return;
       size += c.length;
       if (size > MAX_BODY) {
+        rejected = true;
         reject(new ApiError(413, 'payload_too_large', 'Request body too large.'));
         req.destroy();
         return;
@@ -70,6 +98,7 @@ function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
       chunks.push(c);
     });
     req.on('end', () => {
+      if (rejected) return;
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) {
         resolveBody({});
@@ -81,7 +110,7 @@ function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
         reject(new ApiError(400, 'bad_json', 'Request body is not valid JSON.'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => { if (!rejected) reject(err); });
   });
 }
 
@@ -130,7 +159,7 @@ function mapEngineError(err: unknown): { status: number; code: string; message: 
     return { status: retryable ? 503 : 502, code: retryable ? 'tts_unavailable' : 'tts_failed', message: 'The selected voice provider could not synthesize this sentence. Try again or choose another voice.', retryable };
   }
   if (/Unsupported site/.test(m)) return { status: 400, code: 'unsupported_site', message: m, retryable: false };
-  if (/No readable content|No chapter list|content container/.test(m)) {
+  if (/No readable content|No chapter list|content container|No substantial chapter|first chapter did not|scanned image|Invalid XRef|Invalid PDF|PDF (?:file|upload|is|contains)|uploaded PDF/i.test(m)) {
     return { status: 422, code: 'no_content', message: m, retryable: false };
   }
   if (/Username must be|Password must be/.test(m)) return { status: 400, code: 'invalid_input', message: m, retryable: false };
@@ -160,6 +189,7 @@ const CONTENT_TYPES: Record<string, string> = {
   '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
@@ -200,7 +230,14 @@ export class VoiceReaderServer {
       tts: this.tts,
       cache: this.cache,
       store: this.storeFor(user),
-      settings: { ...defaultSettings, ...settings },
+      settings: {
+        ...defaultSettings,
+        ...settings,
+        filters: { ...defaultSettings.filters, ...(settings.filters ?? {}) },
+        voice: { ...defaultSettings.voice, ...(settings.voice ?? {}) },
+        characterVoices: { ...defaultSettings.characterVoices, ...(settings.characterVoices ?? {}) },
+        siteCookies: { ...defaultSettings.siteCookies, ...(settings.siteCookies ?? {}) },
+      },
       rateLimits: {
         default: { capacity: 2, refillPerSec: 1 / 3 }, // 1 req / 3s, burst 2
         'www.royalroad.com': { capacity: 4, refillPerSec: 0.5 },
@@ -410,6 +447,50 @@ export class VoiceReaderServer {
       return;
     }
 
+    // ---- local PDF import -------------------------------------------------------
+    if (path === '/api/pdf' && method === 'POST') {
+      const body = await readRawBody(req, MAX_PDF_BODY);
+      let payload: { filename?: unknown; pdfBase64?: unknown; settings?: Partial<ReaderSettings> };
+      try {
+        payload = JSON.parse(body.toString('utf8')) as { filename?: unknown; pdfBase64?: unknown; settings?: Partial<ReaderSettings> };
+      } catch {
+        throw new ApiError(400, 'bad_json', 'The PDF upload could not be read. Please choose the file again.');
+      }
+      const encoded = typeof payload.pdfBase64 === 'string' ? payload.pdfBase64 : '';
+      if (!encoded) throw new ApiError(400, 'missing_pdf', 'Choose a PDF file before importing.');
+      if (encoded.length > Math.ceil((MAX_PDF_FILE * 4) / 3) || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
+        throw new ApiError(413, 'payload_too_large', 'That PDF is too large or is not a valid base64 upload. Choose a file under 16 MB.');
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(Buffer.from(encoded, 'base64'));
+      } catch {
+        throw new ApiError(400, 'bad_pdf', 'That file is not a valid PDF upload.');
+      }
+      if (bytes.length > MAX_PDF_FILE) {
+        throw new ApiError(413, 'payload_too_large', 'That PDF is larger than 16 MB. Choose a smaller file.');
+      }
+      if (!(bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d)) {
+        throw new ApiError(400, 'bad_pdf', 'That file does not look like a PDF.');
+      }
+      const settings = payload.settings ?? {};
+      const mergedSettings: ReaderSettings = {
+        ...defaultSettings,
+        ...settings,
+        filters: { ...defaultSettings.filters, ...(settings.filters ?? {}) },
+        voice: { ...defaultSettings.voice, ...(settings.voice ?? {}) },
+        characterVoices: { ...defaultSettings.characterVoices, ...(settings.characterVoices ?? {}) },
+        siteCookies: { ...defaultSettings.siteCookies, ...(settings.siteCookies ?? {}) },
+      };
+      try {
+        const result = await extractPdfChapter(bytes, String(payload.filename ?? 'Uploaded book.pdf'), mergedSettings);
+        json(res, 200, result);
+      } catch (err) {
+        error(res, err);
+      }
+      return;
+    }
+
     // ---- story / chapter picker ----
     if (path === '/api/story' && method === 'GET') {
       const rawUrl = url.searchParams.get('url') ?? '';
@@ -507,7 +588,15 @@ export class VoiceReaderServer {
     if (path === '/api/settings' && method === 'PUT') {
       const user = (await this.currentUser(req)) ?? 'guest';
       const { settings } = await readBody(req);
-      const merged: ReaderSettings = { ...defaultSettings, ...(settings as ReaderSettings) };
+      const incoming = settings as Partial<ReaderSettings>;
+      const merged: ReaderSettings = {
+        ...defaultSettings,
+        ...incoming,
+        filters: { ...defaultSettings.filters, ...(incoming.filters ?? {}) },
+        voice: { ...defaultSettings.voice, ...(incoming.voice ?? {}) },
+        characterVoices: { ...defaultSettings.characterVoices, ...(incoming.characterVoices ?? {}) },
+        siteCookies: { ...defaultSettings.siteCookies, ...(incoming.siteCookies ?? {}) },
+      };
       await setJSON(this.storeFor(user), 'settings', merged);
       json(res, 200, { settings: merged });
       return;

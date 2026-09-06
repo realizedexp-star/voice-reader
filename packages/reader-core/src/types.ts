@@ -97,6 +97,8 @@ export interface Sentence {
   kind: SentenceKind;
   /** True when the sentence is inside quotation marks (spoken dialogue). */
   dialogue: boolean;
+  /** Stable, normalized speaker key when dialogue attribution identifies one. */
+  speakerId?: string | null;
   emphasis: boolean;
   emotion: EmotionTag | null;
 }
@@ -149,6 +151,8 @@ export interface ReaderSettings {
   dialogueShift: number;
   /** Whether dialogue gets a distinct voice tint at all. */
   dialogueVoicing: boolean;
+  /** Explicit character-to-voice assignments, stable across chapters/sessions. */
+  characterVoices: Record<string, VoiceSpec>;
   /** Read italicized/bold text with extra emphasis. */
   emphasisOn: boolean;
   autoNext: boolean;
@@ -169,6 +173,7 @@ export const defaultSettings: ReaderSettings = {
   expressiveness: 0.7,
   dialogueShift: 2,
   dialogueVoicing: true,
+  characterVoices: {},
   emphasisOn: true,
   autoNext: true,
   interChapterPauseMs: 1200,

@@ -24,9 +24,15 @@ This repository includes `render.yaml` for a one-service Render Blueprint. To de
 4. In the service's **Environment** page, add your own provider credentials. Render keeps `sync: false` values private; never commit keys or paste them into source code.
 5. Open the generated `https://...onrender.com` URL, open **Settings**, and use **Preview** and **Test** for every provider you configured.
 
-The free Render plan is suitable for trying the app, but its filesystem is ephemeral: server-side accounts, server cache, and server positions can be lost on a restart or deploy. The app's browser-local chapter/audio cache and local position still work on the phone. For durable server data, use a paid Render persistent disk mounted at `/var/data` and set `VOICE_READER_DATA=/var/data`, or migrate account/cache storage to a managed database before relying on cross-device sync. Persistent disks are not available on Render's free web services.
+The free Render plan is suitable for trying the app, but its filesystem is ephemeral: server-side accounts, server cache, and server positions can be lost on a restart or deploy. The app's browser-local chapter/audio cache and local position still work on the phone. For durable server data, use a paid Render persistent disk mounted at `/var/data` and set `VOICE_READER_DATA=/var/data`, or migrate account/cache storage to a managed database before relying on cross-device sync.
+
+The home screen has three source modes: Royal Road, Novel Phoenix, and **Upload PDF**. PDF import is local-user initiated, accepts text PDFs up to 16 MB, skips cover/front matter/table-of-contents pages, detects the first substantial chapter, and begins at the first word after that heading. Scanned image-only PDFs need OCR before import; the app never tries to bypass DRM or access controls. Persistent disks are not available on Render's free web services.
 
 Render supplies `PORT` automatically; the server listens on it and binds to `0.0.0.0`. No custom domain is needed—the generated Render URL already uses HTTPS. A custom domain can be added later.
+
+### Mobile playback and background audio
+
+For dependable screen-lock/background playback, choose a configured cloud provider in Settings and use the generated-audio path. It uses a real persistent HTML audio element, Media Session metadata/actions, cached audio, and limited recovery after phone-call/Bluetooth interruptions. The free Browser voice uses the platform Web Speech API; iOS/Android may suspend Web Speech when the tab is backgrounded, so no website can guarantee lock-screen continuation for that fallback. Add the deployed site to the phone home screen, start playback from a user tap, and allow media/audio permissions when prompted.
 
 ### Provider verification
 

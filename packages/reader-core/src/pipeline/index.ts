@@ -37,6 +37,62 @@ export function filterBlocks(blocks: ContentBlock[], settings: ReaderSettings): 
   });
 }
 
+const SPEAKER_VERBS = '(?:said|asked|replied|answered|whispered|shouted|yelled|muttered|called|insisted|wondered|exclaimed|continued|added|cried|snapped|growled|murmured|breathed)';
+const SPEAKER_NAME = "([A-Z][A-Za-z'’-]*(?:\\s+[A-Z][A-Za-z'’-]*){0,2})";
+
+/**
+ * Best-effort local attribution. It deliberately only accepts capitalized
+ * names next to a dialogue verb; uncertain text gets a deterministic paragraph
+ * stable attribution instead of changing voices between sentences.
+ */
+export function inferSpeakerId(text: string, dialogue: boolean, fallback: string | null = null): string | null {
+  if (!dialogue) return null;
+  const patterns = [
+    new RegExp(`${SPEAKER_VERBS}\\s+(?:the\\s+)?${SPEAKER_NAME}\\b`),
+    new RegExp(`${SPEAKER_NAME}\\s+${SPEAKER_VERBS}\\b`),
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(text);
+    if (match?.[1]) {
+      return match[1].trim().toLocaleLowerCase().replace(/\\s+/g, '-');
+    }
+  }
+  return fallback;
+}
+
+/** Exported helper used by hosts that want to show/confirm detected speakers. */
+export function normalizeSpeakerId(value: string): string {
+  return value.trim().toLocaleLowerCase().replace(/\s+/g, '-');
+}
+
+function assignSpeakerIds(sentences: Sentence[]): Sentence[] {
+  let activeSpeaker: string | null = null;
+  return sentences.map((sentence) => {
+    // Keep the last explicitly recognized speaker across paragraph boundaries.
+    // This is intentionally conservative about changing identity: a speaker
+    // stays assigned until another explicit dialogue tag names someone else.
+    if (!sentence.dialogue) return { ...sentence, speakerId: null };
+    const explicit = inferSpeakerId(sentence.text, true);
+    if (explicit) activeSpeaker = explicit;
+    return {
+      ...sentence,
+      // Once a speaker is recognized, subsequent unattributed dialogue keeps
+      // that identity until another explicit speaker tag is found. This makes
+      // the character-to-voice assignment persistent instead of random.
+      speakerId: explicit || activeSpeaker || null,
+    };
+  });
+}
+
+function assignBlockSpeakerHints(sentences: Sentence[], blocks: ContentBlock[]): Sentence[] {
+  return sentences.map((sentence) => {
+    if (!sentence.dialogue || sentence.speakerId) return sentence;
+    const blockText = blocks[sentence.blockIndex]?.text ?? '';
+    const attributed = inferSpeakerId(blockText, true);
+    return attributed ? { ...sentence, speakerId: attributed } : sentence;
+  });
+}
+
 export interface ProcessOptions {
   settings: ReaderSettings;
   toneAnalyzer?: ToneAnalyzer;
@@ -83,7 +139,8 @@ export async function processChapter(
     }
   }
 
-  const annotated: AnnotatedSentence[] = annotateSentences(sentences, settings, emotions);
+  const attributed = assignBlockSpeakerHints(assignSpeakerIds(sentences), blocks);
+  const annotated: AnnotatedSentence[] = annotateSentences(attributed, settings, emotions);
   return { ...chapter, blocks, sentences: annotated };
 }
 

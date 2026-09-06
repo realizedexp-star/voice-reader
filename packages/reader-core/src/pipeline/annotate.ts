@@ -5,8 +5,8 @@
  *
  *  - sentence-type detection (question / exclamation / trailing / statement)
  *    -> pitch contour & rate adjustments
- *  - dialogue detection (quotation marks) -> a slightly different voice tint,
- *    alternating between speakers paragraph-by-paragraph
+ *  - dialogue detection (quotation marks) -> a consistent dialogue tint;
+ *    identified speakers are assigned by the player and never randomly swapped
  *  - punctuation-aware pausing (em-dashes, paragraph/scene breaks)
  *  - emphasis from italicized/bold HTML -> louder, slower, brighter
  *  - emotional tone tagging (heuristic now; LLM-swappable via ToneAnalyzer)
@@ -26,7 +26,7 @@ import type {
 } from '../types.js';
 
 export interface ProsodyState {
-  /** Alternating dialogue speaker index, reset per paragraph. */
+  /** Kept for host compatibility; no random alternation is used. */
   dialogueToggle: boolean;
 }
 
@@ -109,12 +109,12 @@ export function computeProsody(s: Sentence, settings: ReaderSettings, state: Pro
   let rate = kind.rate * (0.3 + 0.7 * e);
   let volume = kind.volume * e;
 
-  // Dialogue: alternate a slight voice tint between consecutive lines so
-  // speakers are distinguishable.
+  // Dialogue gets a stable tint. Identified speakers keep a deterministic
+  // per-speaker contour; unattributed dialogue uses one fixed tint so it never
+  // appears to jump between random character voices.
   if (settings.dialogueVoicing && s.dialogue) {
-    const shift = settings.dialogueShift * (state.dialogueToggle ? 1 : -1);
+    const shift = s.speakerId ? stableSpeakerShift(s.speakerId, settings.dialogueShift) : settings.dialogueShift;
     pitch += shift * e;
-    state.dialogueToggle = !state.dialogueToggle;
   }
 
   // Emphasis (italic/bold) — louder, slightly brighter, a touch slower.
@@ -154,6 +154,16 @@ export function computeProsody(s: Sentence, settings: ReaderSettings, state: Pro
     pauseBeforeMs: 0,
     pauseAfterMs: pauseAfter,
   };
+}
+
+function stableSpeakerShift(speakerId: string, magnitude: number): number {
+  let hash = 2166136261;
+  for (let i = 0; i < speakerId.length; i++) {
+    hash ^= speakerId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  // Keep the configured magnitude while making the sign stable.
+  return (hash >>> 0) % 2 === 0 ? magnitude : -magnitude;
 }
 
 function clamp(v: number, lo: number, hi: number): number {

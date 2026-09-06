@@ -48,7 +48,6 @@ import { getRobots, isPathAllowed, ROBOTS_USER_AGENT } from './robots.js';
 import { processChapter, heuristicToneAnalyzer } from './pipeline/index.js';
 import { buildSentenceSSML, DEFAULT_CAPABILITIES } from './pipeline/ssml.js';
 import { AutoNextController } from './progression.js';
-import { mockParamsFor } from './tts/mock.js';
 import { estimateCostUsd } from './tts/cost.js';
 
 export interface EngineOptions {
@@ -342,6 +341,7 @@ export class ReaderEngine {
       s.expressiveness,
       s.dialogueShift,
       s.dialogueVoicing,
+      JSON.stringify(s.characterVoices),
       s.emphasisOn,
       s.filters.includeAuthorNotes,
     ]);
@@ -394,6 +394,10 @@ export class ReaderEngine {
   ): Promise<SegmentSynthesisResult> {
     const providerId = this.settings.ttsProviderId;
     const provider = this.tts.get(providerId);
+    const mappedVoice = sentence.speakerId ? this.settings.characterVoices[sentence.speakerId] : null;
+    const selectedVoice = mappedVoice && (!mappedVoice.providerId || mappedVoice.providerId === providerId)
+      ? mappedVoice
+      : this.settings.voice;
     const key = cacheKey(
       'audio',
       this.settingsHash(),
@@ -423,20 +427,30 @@ export class ReaderEngine {
       request = {
         ssml: '',
         text: sentence.text,
-        voice: this.settings.voice,
+        voice: selectedVoice,
         providerId,
-        options: { ...mockParamsFor(sentence) },
+        options: {
+          prosody: {
+            pitch: sentence.prosody.pitch,
+            rate: sentence.prosody.rate,
+            volume: sentence.prosody.volume,
+          },
+          kind: sentence.kind,
+          emphasis: sentence.emphasis,
+          emotion: sentence.emotion,
+          dialogue: sentence.dialogue,
+        },
       };
     } else {
       const ssml = buildSentenceSSML(sentence, {
         capabilities: caps,
-        voiceName: provider.supportsSSML && caps.prosody ? this.settings.voice.id : null,
-        languageCode: this.settings.voice.languageCode,
+        voiceName: provider.supportsSSML && caps.prosody ? selectedVoice.id : null,
+        languageCode: selectedVoice.languageCode,
       });
       request = {
         ssml,
         text: sentence.text,
-        voice: this.settings.voice,
+        voice: selectedVoice,
         providerId,
         options: { caps },
       };
@@ -501,13 +515,14 @@ export class ReaderEngine {
         ...saved,
         filters: { ...defaultSettings.filters, ...(saved.filters ?? {}) },
         voice: { ...defaultSettings.voice, ...(saved.voice ?? {}) },
+        characterVoices: { ...(saved.characterVoices ?? {}) },
         siteCookies: { ...(saved.siteCookies ?? {}) },
       };
     }
   }
 
   getSettings(): ReaderSettings {
-    return { ...this.settings, filters: { ...this.settings.filters }, voice: { ...this.settings.voice }, siteCookies: { ...this.settings.siteCookies } };
+    return { ...this.settings, filters: { ...this.settings.filters }, voice: { ...this.settings.voice }, characterVoices: { ...this.settings.characterVoices }, siteCookies: { ...this.settings.siteCookies } };
   }
 
   async updateSettings(partial: Partial<ReaderSettings>): Promise<ReaderSettings> {
@@ -516,6 +531,7 @@ export class ReaderEngine {
       ...partial,
       filters: { ...this.settings.filters, ...(partial.filters ?? {}) },
       voice: { ...this.settings.voice, ...(partial.voice ?? {}) },
+      characterVoices: { ...this.settings.characterVoices, ...(partial.characterVoices ?? {}) },
       siteCookies: { ...this.settings.siteCookies, ...(partial.siteCookies ?? {}) },
     };
     await setJSON(this.store, 'settings', this.settings);

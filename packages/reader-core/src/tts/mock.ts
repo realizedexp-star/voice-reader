@@ -56,12 +56,13 @@ export interface MockSentenceParams {
   emphasis: boolean;
   emotion: string | null;
   dialogue: boolean;
+  voiceId?: string;
 }
 
 export function synthesizeMockWav(params: MockSentenceParams): Uint8Array {
   const { text } = params;
   const wordCount = Math.max(1, text.split(/\s+/).length);
-  const baseFreq = voiceBaseFreq('mock-tone');
+  const baseFreq = voiceBaseFreq(params.voiceId || 'mock-tone');
   const freq = baseFreq * Math.pow(2, params.pitch / 12);
   const durSec = Math.min(14, Math.max(0.55, (wordCount * 0.26) / params.rate));
   const n = Math.floor(durSec * SAMPLE_RATE);
@@ -168,6 +169,7 @@ export function paramsFromRequest(req: TTSSynthesisRequest): MockSentenceParams 
     emphasis: opts.emphasis ?? false,
     emotion: opts.emotion ?? null,
     dialogue: opts.dialogue ?? false,
+    voiceId: req.voice.id,
   };
 }
 

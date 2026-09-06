@@ -5,6 +5,8 @@ import {
   computeProsody,
   defaultSettings,
   heuristicEmotion,
+  inferSpeakerId,
+  processChapter,
   type ProsodyState,
   type Sentence,
 } from '@voice-reader/core';
@@ -49,15 +51,21 @@ test('expressiveness scales prosody contrast', () => {
   assert.ok(a.volume >= b.volume, 'expressiveness increases volume contrast');
 });
 
-test('dialogue alternates speaker pitch', () => {
+test('dialogue attribution is stable when a speaker is named', () => {
+  assert.equal(inferSpeakerId('"Hello," said Alice.', true), 'alice');
+  assert.equal(inferSpeakerId('Alice asked, "Why?"', true), 'alice');
+  assert.equal(inferSpeakerId('"Hello there."', true, 'dialogue-unknown'), 'dialogue-unknown');
+});
+
+test('unattributed dialogue keeps one stable pitch tint', () => {
   const settings = defaultSettings;
   const st = state();
   const d1 = computeProsody(sent('"Hello."', { dialogue: true }), settings, st);
   const d2 = computeProsody(sent('"Hi."', { dialogue: true }), settings, st);
   const d3 = computeProsody(sent('"Hey."', { dialogue: true }), settings, st);
   assert.ok(d1.pitch !== 0, 'dialogue gets a pitch shift');
-  assert.ok(d1.pitch === -d2.pitch, 'consecutive speakers alternate');
-  assert.ok(d2.pitch === -d3.pitch, 'alternation continues');
+  assert.equal(d1.pitch, d2.pitch, 'unattributed dialogue does not randomly switch');
+  assert.equal(d2.pitch, d3.pitch, 'unattributed dialogue remains stable');
 });
 
 test('baseRate multiplies into rate', () => {
@@ -68,7 +76,7 @@ test('baseRate multiplies into rate', () => {
   assert.equal(a.rate, b.rate * 0.75);
 });
 
-test('paragraph breaks reset dialogue alternation', () => {
+test('paragraph boundaries keep unattributed dialogue tint stable', () => {
   const settings = defaultSettings;
   const st: ProsodyState = { dialogueToggle: false };
   const p1 = computeProsody(sent('"A."', { dialogue: true }), settings, st);

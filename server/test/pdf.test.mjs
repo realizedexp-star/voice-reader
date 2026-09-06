@@ -1,0 +1,35 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { extractPdfChapter } from '../dist/pdf.js';
+import { defaultSettings } from '@voice-reader/core';
+
+// Small text PDF fixture generated as a valid PDF with one page. The test is
+// intentionally self-contained so it does not need a checked-in binary file.
+function onePagePdf(lines) {
+  const stream = `BT /F1 12 Tf 72 730 Td ${lines.map((line, i) => `(${line.replace(/[()\\]/g, '\\$&')}) Tj ${i < lines.length - 1 ? '0 -18 Td' : ''}`).join(' ')} ET`;
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  objects.forEach((object, index) => { offsets[index + 1] = pdf.length; pdf += `${index + 1} 0 obj\n${object}\nendobj\n`; });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return new TextEncoder().encode(pdf);
+}
+
+test('PDF import skips contents and starts with first chapter words', async () => {
+  const filler = 'A substantial opening paragraph follows here with enough ordinary prose to prove this is a real chapter and not merely a table of contents entry.';
+  const bytes = onePagePdf(['Table of Contents', 'Chapter 1 ........ 7', 'Chapter 2 ........ 20', 'Chapter 1', filler]);
+  const result = await extractPdfChapter(bytes, 'storybook.pdf', defaultSettings);
+  assert.equal(result.firstChapter, 'Chapter 1');
+  assert.ok(result.chapter.sentences.length > 0);
+  assert.match(result.chapter.sentences[0].text, /^A substantial opening paragraph/);
+  assert.doesNotMatch(result.chapter.sentences[0].text, /Table of Contents|Chapter 1/);
+});

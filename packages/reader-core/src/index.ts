@@ -70,6 +70,8 @@ export {
   normalizeWhitespace,
   processChapter,
   splitSentences,
+  inferSpeakerId,
+  normalizeSpeakerId,
 } from './pipeline/index.js';
 export type { ProsodyState } from './pipeline/annotate.js';
 
