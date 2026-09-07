@@ -91,6 +91,20 @@ test('register → login → me roundtrip with bad-password rejection', async ()
   assert.equal(me.status, 200);
   assert.equal(me.data.user.username, 'readerfan');
 
+  // A fresh server instance must still see accounts created by the previous
+  // instance; this protects against losing the account between deploys/restarts.
+  const restarted = new VoiceReaderServer({ dataDir, httpClient: fakeHttp, logger: () => {} });
+  const restartedHttp = createServer(restarted.handle);
+  await new Promise((r) => restartedHttp.listen(0, r));
+  const restartedBase = `http://127.0.0.1:${restartedHttp.address().port}`;
+  const restartedLogin = await fetch(restartedBase + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'readerfan', password: 'hunter22' }),
+  });
+  assert.equal(restartedLogin.status, 200, 'account survives a server restart');
+  await new Promise((r) => restartedHttp.close(r));
+
   // logout invalidates the token
   await call('/api/auth/logout', { method: 'POST', token: login.data.token });
   const meAfter = await call('/api/auth/me', { token: login.data.token });

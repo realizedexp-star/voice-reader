@@ -341,6 +341,8 @@ export class ReaderEngine {
       s.expressiveness,
       s.dialogueShift,
       s.dialogueVoicing,
+      s.adaptiveReading,
+      s.adaptiveIntensity,
       JSON.stringify(s.characterVoices),
       s.emphasisOn,
       s.filters.includeAuthorNotes,

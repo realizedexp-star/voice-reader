@@ -2,10 +2,9 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { KeyValueStore } from './types.js';
 
-/** JSON file store with atomic (tmp + rename) writes, coalesced. */
+/** JSON file store with atomic (tmp + rename) writes. */
 export class FileStore implements KeyValueStore {
   private mem = new Map<string, string>();
-  private dirty = false;
 
   constructor(private readonly file: string) {
     mkdirSync(dirname(file), { recursive: true });
@@ -23,13 +22,9 @@ export class FileStore implements KeyValueStore {
 
   async set(key: string, value: string): Promise<void> {
     this.mem.set(key, value);
-    if (this.dirty) return; // coalesce writes while one is pending
-    this.dirty = true;
-    queueMicrotask(() => this.flush());
-  }
-
-  private flush(): void {
-    this.dirty = false;
+    // Persist before resolving. The previous microtask-only flush could lose
+    // a newly registered account when Render or a local process restarted
+    // immediately after the HTTP response.
     const tmp = this.file + '.tmp';
     writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.mem), null, 1));
     renameSync(tmp, this.file);

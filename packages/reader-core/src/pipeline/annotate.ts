@@ -101,6 +101,7 @@ export interface AnnotateOptions {
 /** Compute prosody for one sentence. Pure given the (mutable) dialogue state. */
 export function computeProsody(s: Sentence, settings: ReaderSettings, state: ProsodyState): Prosody {
   const e = 0.4 + 0.6 * settings.expressiveness; // expressiveness scalar
+  const adaptive = settings.adaptiveReading ? Math.min(1, Math.max(0, settings.adaptiveIntensity)) : 0;
   const kind = KIND_BASE[s.kind];
 
   // Kind-level contrast scales with expressiveness: at 0 the reader is flat,
@@ -144,6 +145,17 @@ export function computeProsody(s: Sentence, settings: ReaderSettings, state: Pro
   if (s.kind === 'trailing') pauseAfter = 340;
   if (hasComma) pauseAfter += 15;
   if (hasDash) pauseAfter += 25;
+
+  // Adaptive reading adds a small, bounded performance adjustment based on
+  // sentence shape. It remains predictable and never changes a character's voice.
+  if (adaptive > 0) {
+    const words = s.text.trim().split(/\s+/).filter(Boolean).length;
+    if (words >= 24) rate -= 0.07 * adaptive;
+    else if (words <= 6) rate += 0.035 * adaptive;
+    if (s.dialogue) rate -= 0.015 * adaptive;
+    if (s.kind === 'question' || s.kind === 'trailing') rate -= 0.02 * adaptive;
+    if (s.kind === 'exclamation') rate += 0.025 * adaptive;
+  }
 
   const rateFinal = Math.min(2, Math.max(0.5, (1 + rate) * settings.baseRate));
 

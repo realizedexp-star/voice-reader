@@ -65,4 +65,5 @@ Restart the server after changing credentials, then open Settings to confirm a p
 - Paywalls, login requirements, missing chapters, blocked requests, and empty content are surfaced as structured errors.
 - Site cookies are user-supplied, stored locally/server-side for that user, and are not logged or shared.
 - Browser speech provides a no-key accessibility fallback; the offline mock voice is available for testing and voice previews.
-- Chapter text is annotated for sentence type, dialogue, emphasis, emotion heuristics, SSML prosody, and punctuation-aware pauses.
+- Chapter text is annotated for sentence type, dialogue, emphasis, emotion heuristics, SSML prosody, punctuation-aware pauses, and **adaptive reading**. Adaptive reading is enabled by default and gently slows long or emotionally heavy sentences while giving short lines a natural lift; its intensity can be changed in Settings.
+- Voice menus are English-only (`en-US`, `en-GB`, and other `en-*` voices). Non-English browser/provider voices are filtered out before assignment or synthesis.

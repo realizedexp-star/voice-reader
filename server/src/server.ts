@@ -60,6 +60,31 @@ const MAX_PDF_FILE = 16 * 1024 * 1024;
 // Base64 adds roughly one third, plus a small JSON envelope.
 const MAX_PDF_BODY = Math.ceil(MAX_PDF_FILE * 4 / 3) + 64 * 1024;
 
+function isEnglishVoice(languageCode: unknown): boolean {
+  return /^en(?:-|$)/i.test(String(languageCode || 'en-US'));
+}
+
+function englishVoiceOrDefault(voice: ReaderSettings['voice']): ReaderSettings['voice'] {
+  return isEnglishVoice(voice.languageCode) ? voice : defaultSettings.voice;
+}
+
+function mergeReaderSettings(incoming: Partial<ReaderSettings> = {}): ReaderSettings {
+  const voices = Object.fromEntries(
+    Object.entries(incoming.characterVoices ?? {}).filter(([, voice]) => isEnglishVoice(voice?.languageCode))
+  );
+  return {
+    ...defaultSettings,
+    ...incoming,
+    filters: { ...defaultSettings.filters, ...(incoming.filters ?? {}) },
+    voice: englishVoiceOrDefault({ ...defaultSettings.voice, ...(incoming.voice ?? {}) }),
+    characterVoices: voices,
+    siteCookies: { ...defaultSettings.siteCookies, ...(incoming.siteCookies ?? {}) },
+    adaptiveReading: incoming.adaptiveReading !== false,
+    adaptiveIntensity: Math.max(0, Math.min(1, Number(incoming.adaptiveIntensity ?? defaultSettings.adaptiveIntensity))),
+  };
+}
+
+
 function readRawBody(req: IncomingMessage, maxBytes = MAX_BODY): Promise<Buffer> {
   return new Promise((resolveBody, reject) => {
     let size = 0;
@@ -230,14 +255,7 @@ export class VoiceReaderServer {
       tts: this.tts,
       cache: this.cache,
       store: this.storeFor(user),
-      settings: {
-        ...defaultSettings,
-        ...settings,
-        filters: { ...defaultSettings.filters, ...(settings.filters ?? {}) },
-        voice: { ...defaultSettings.voice, ...(settings.voice ?? {}) },
-        characterVoices: { ...defaultSettings.characterVoices, ...(settings.characterVoices ?? {}) },
-        siteCookies: { ...defaultSettings.siteCookies, ...(settings.siteCookies ?? {}) },
-      },
+      settings: mergeReaderSettings(settings),
       rateLimits: {
         default: { capacity: 2, refillPerSec: 1 / 3 }, // 1 req / 3s, burst 2
         'www.royalroad.com': { capacity: 4, refillPerSec: 0.5 },
@@ -369,7 +387,7 @@ export class VoiceReaderServer {
         available: p.isAvailable(),
         status: p.needsCredentials ? (p.isAvailable() ? 'configured' : 'needs_credentials') : 'local',
         credentialHint: p.needsCredentials ? credentialHints[p.id] : undefined,
-        voices: p.listVoices(),
+        voices: p.listVoices().filter((voice) => isEnglishVoice(voice.languageCode)),
       }));
       providers.push({
         id: 'browser-speech',
@@ -473,15 +491,7 @@ export class VoiceReaderServer {
       if (!(bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d)) {
         throw new ApiError(400, 'bad_pdf', 'That file does not look like a PDF.');
       }
-      const settings = payload.settings ?? {};
-      const mergedSettings: ReaderSettings = {
-        ...defaultSettings,
-        ...settings,
-        filters: { ...defaultSettings.filters, ...(settings.filters ?? {}) },
-        voice: { ...defaultSettings.voice, ...(settings.voice ?? {}) },
-        characterVoices: { ...defaultSettings.characterVoices, ...(settings.characterVoices ?? {}) },
-        siteCookies: { ...defaultSettings.siteCookies, ...(settings.siteCookies ?? {}) },
-      };
+      const mergedSettings = mergeReaderSettings(payload.settings ?? {});
       try {
         const result = await extractPdfChapter(bytes, String(payload.filename ?? 'Uploaded book.pdf'), mergedSettings);
         json(res, 200, result);
@@ -589,14 +599,7 @@ export class VoiceReaderServer {
       const user = (await this.currentUser(req)) ?? 'guest';
       const { settings } = await readBody(req);
       const incoming = settings as Partial<ReaderSettings>;
-      const merged: ReaderSettings = {
-        ...defaultSettings,
-        ...incoming,
-        filters: { ...defaultSettings.filters, ...(incoming.filters ?? {}) },
-        voice: { ...defaultSettings.voice, ...(incoming.voice ?? {}) },
-        characterVoices: { ...defaultSettings.characterVoices, ...(incoming.characterVoices ?? {}) },
-        siteCookies: { ...defaultSettings.siteCookies, ...(incoming.siteCookies ?? {}) },
-      };
+      const merged = mergeReaderSettings(incoming);
       await setJSON(this.storeFor(user), 'settings', merged);
       json(res, 200, { settings: merged });
       return;

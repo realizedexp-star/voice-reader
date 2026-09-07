@@ -147,6 +147,10 @@ export interface ReaderSettings {
   baseRate: number;
   /** Expressiveness intensity 0..1 — scales pitch/volume contrast. */
   expressiveness: number;
+  /** Expressive performance follows sentence length, dialogue, punctuation, and tone. */
+  adaptiveReading: boolean;
+  /** Strength of adaptive pacing, 0..1. */
+  adaptiveIntensity: number;
   /** Magnitude (semitones) of the pitch shift used for dialogue lines. */
   dialogueShift: number;
   /** Whether dialogue gets a distinct voice tint at all. */
@@ -171,6 +175,8 @@ export const defaultSettings: ReaderSettings = {
   voice: { id: 'default', name: 'Default', languageCode: 'en-US' },
   baseRate: 1.0,
   expressiveness: 0.7,
+  adaptiveReading: true,
+  adaptiveIntensity: 0.7,
   dialogueShift: 2,
   dialogueVoicing: true,
   characterVoices: {},

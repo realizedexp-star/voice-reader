@@ -85,6 +85,8 @@ const DEFAULT_SETTINGS = {
   expressiveness: 0.7,
   dialogueShift: 2,
   dialogueVoicing: true,
+  adaptiveReading: true,
+  adaptiveIntensity: 0.7,
   characterVoices: {},
   emphasisOn: true,
   autoNext: true,
@@ -235,6 +237,8 @@ function chapterCacheKey(url) {
     state.settings?.expressiveness,
     state.settings?.dialogueShift,
     state.settings?.dialogueVoicing,
+    state.settings?.adaptiveReading,
+    state.settings?.adaptiveIntensity,
     state.settings?.characterVoices,
     state.settings?.emphasisOn,
   ]);
@@ -253,6 +257,8 @@ function audioCacheKey(sentence) {
     state.settings.expressiveness,
     state.settings.dialogueShift,
     state.settings.dialogueVoicing,
+    state.settings.adaptiveReading,
+    state.settings.adaptiveIntensity,
     state.settings.characterVoices,
     state.speed,
   ]);
@@ -505,9 +511,16 @@ async function boot() {
         localStorage.removeItem('vr_user');
       }
     } catch (err) {
-      // server unreachable: keep local settings, continue as guest
-      reportError('auth check', err);
-      state.token = null;
+      // A temporary network outage must not turn a valid saved account into a
+      // guest session. Keep the token and cached identity; an explicit invalid
+      // session is already represented by the successful `{ user: null }`
+      // response above.
+      if (err instanceof ApiError && err.status === 0) {
+        try { state.user = JSON.parse(localStorage.getItem('vr_user') || 'null'); } catch { state.user = null; }
+        tokenOk = Boolean(state.user);
+      } else {
+        reportError('auth check', err);
+      }
     }
   }
   if (!tokenOk) state.user = null;
@@ -554,14 +567,15 @@ function providerById(id) {
 
 function voicesFor(provider) {
   if (provider.id === 'browser-speech') {
-    return state.browserVoices.map((v) => ({
-      id: v.name,
-      name: `${v.name}${v.lang ? ` · ${v.lang}` : ''}`,
-      languageCode: v.lang || 'en-US',
-      providerId: 'browser-speech',
-    }));
+    return state.browserVoices.filter((v) => /^en(?:-|$)/i.test(v.lang || ''))
+      .map((v) => ({
+        id: v.name,
+        name: `${v.name}${v.lang ? ` · ${v.lang}` : ''}`,
+        languageCode: v.lang || 'en-US',
+        providerId: 'browser-speech',
+      }));
   }
-  return provider.voices || [];
+  return (provider.voices || []).filter((voice) => /^en(?:-|$)/i.test(voice.languageCode || 'en-US'));
 }
 
 // ---------------------------------------------------------------------------
@@ -579,6 +593,10 @@ function mergeSettings(s) {
     characterVoices: { ...(src.characterVoices || {}) },
     siteCookies: { ...((src.siteCookies || {})) },
   };
+  if (!/^en(?:-|$)/i.test(out.voice.languageCode || '')) out.voice = { ...base.voice };
+  out.characterVoices = Object.fromEntries(Object.entries(out.characterVoices).filter(([, voice]) => /^en(?:-|$)/i.test(voice?.languageCode || '')));
+  out.adaptiveIntensity = Math.max(0, Math.min(1, Number(out.adaptiveIntensity) || 0));
+  out.adaptiveReading = out.adaptiveReading !== false;
   return out;
 }
 
@@ -1278,7 +1296,6 @@ function browserVoiceForSentence(sentence) {
   const language = selected.languageCode || 'en-US';
   return state.browserVoices.find((voice) => voice.lang === language)
     || state.browserVoices.find((voice) => voice.lang?.split('-')[0] === language.split('-')[0])
-    || state.browserVoices[0]
     || null;
 }
 
@@ -1697,15 +1714,18 @@ function speakBrowser(s) {
       }
       const after = s.prosody.pauseAfterMs || 0;
       if (after > 0) {
+        // Mark the intentional inter-sentence gap immediately. If the page
+        // returns from the background during this gap, recovery must continue
+        // forward rather than replaying the sentence that already ended.
+        state.pendingAdvance = true;
         setTimeout(() => {
           if (state.stopped || token !== state.speakToken) return;
-          if (state.paused) {
-            state.pendingAdvance = true;
-            return;
-          }
+          if (state.paused) return;
+          state.pendingAdvance = false;
           nextSentenceAuto();
         }, after);
       } else {
+        state.pendingAdvance = false;
         nextSentenceAuto();
       }
     };
@@ -2213,9 +2233,13 @@ function buildSettingsBody(body) {
         <output>${Math.round(tts.expressiveness * 100)}%</output>
       </div>
       <div class="slider-row">
-        <label for="set-dlg">Dialogue pitch shift</label>
-        <input type="range" id="set-dlg" min="0" max="6" step="0.5" value="${tts.dialogueShift}">
-        <output>+${tts.dialogueShift} st</output>
+        <label for="set-adapt">Adaptive reading</label>
+        <input type="range" id="set-adapt" min="0" max="1" step="0.05" value="${tts.adaptiveIntensity}">
+        <output>${Math.round(tts.adaptiveIntensity * 100)}%</output>
+      </div>
+      <div class="toggle-row">
+        <label for="set-adaptive-on">Adapt pacing to sentence length, dialogue, and emotion</label>
+        <span class="switch"><input type="checkbox" id="set-adaptive-on" ${tts.adaptiveReading ? 'checked' : ''}><span class="sl"></span></span>
       </div>
       <div class="toggle-row">
         <label for="set-dlgv">Tint dialogue voices differently</label>
@@ -2396,7 +2420,9 @@ function buildSettingsBody(body) {
   wireSlider(body, 'set-rate', (v) => { tts.baseRate = v; });
   wireSlider(body, 'set-expr', (v) => { tts.expressiveness = v; });
   wireSlider(body, 'set-dlg', (v) => { tts.dialogueShift = v; });
+  wireSlider(body, 'set-adapt', (v) => { tts.adaptiveIntensity = v; });
   wireSlider(body, 'set-pause', (v) => { tts.interChapterPauseMs = v; });
+  wireToggle(body, 'set-adaptive-on', (v) => { tts.adaptiveReading = v; });
   wireToggle(body, 'set-dlgv', (v) => { tts.dialogueVoicing = v; });
   wireToggle(body, 'set-emph', (v) => { tts.emphasisOn = v; });
   wireToggle(body, 'set-auto', (v) => { tts.autoNext = v; });

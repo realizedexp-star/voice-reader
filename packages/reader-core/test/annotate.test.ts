@@ -68,6 +68,19 @@ test('unattributed dialogue keeps one stable pitch tint', () => {
   assert.equal(d2.pitch, d3.pitch, 'unattributed dialogue remains stable');
 });
 
+test('adaptive reading changes pacing by sentence shape without changing voice identity', () => {
+  const adaptive = { ...defaultSettings, adaptiveReading: true, adaptiveIntensity: 1 };
+  const fixed = { ...defaultSettings, adaptiveReading: false, adaptiveIntensity: 0 };
+  const longText = 'This is a deliberately long sentence with enough words to invite a calmer adaptive reading pace for the listener while the narrator gives each idea room to breathe.';
+  const short = computeProsody(sent('Wait.'), adaptive, state());
+  const fixedShort = computeProsody(sent('Wait.'), fixed, state());
+  const long = computeProsody(sent(longText), adaptive, state());
+  const fixedLong = computeProsody(sent(longText), fixed, state());
+  assert.ok(short.rate > fixedShort.rate, 'short lines receive a small natural lift');
+  assert.ok(long.rate < fixedLong.rate, 'long lines receive a small natural slowdown');
+  assert.equal(short.pitch, fixedShort.pitch, 'adaptive pacing does not alter voice pitch assignment');
+});
+
 test('baseRate multiplies into rate', () => {
   const slow = { ...defaultSettings, baseRate: 0.75 };
   const normal = defaultSettings;
