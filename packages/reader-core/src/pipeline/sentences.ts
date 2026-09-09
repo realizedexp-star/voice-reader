@@ -43,6 +43,16 @@ function startsDialogueQuote(s: string): boolean {
   return i < s.length && OPEN_QUOTES.has(s[i]!);
 }
 
+function isDialogueSentence(s: string): boolean {
+  if (startsDialogueQuote(s)) return true;
+  // Attribution-first dialogue such as `George said, "Wait."` does not start
+  // with a quote, but it must still use the dialogue pipeline and George's
+  // fixed voice. Require both quotation marks and a speech verb to avoid
+  // treating quoted book titles as character dialogue.
+  return /["\u201c\u201d\u00ab\u00bb]/.test(s)
+    && /\b(?:said|asked|replied|answered|whispered|shouted|yelled|muttered|called|insisted|exclaimed|cried|snapped|growled|murmured)\b/i.test(s);
+}
+
 export function splitSentences(text: string): SplitResult {
   const sentences: string[] = [];
   const dialogueFlags: boolean[] = [];
@@ -56,7 +66,7 @@ export function splitSentences(text: string): SplitResult {
     const s = text.slice(start, end).trim();
     if (s) {
       sentences.push(s);
-      dialogueFlags.push(startsDialogueQuote(s));
+      dialogueFlags.push(isDialogueSentence(s));
     }
     start = end;
   };

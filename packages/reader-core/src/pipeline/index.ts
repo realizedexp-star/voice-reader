@@ -39,30 +39,54 @@ export function filterBlocks(blocks: ContentBlock[], settings: ReaderSettings): 
 
 const SPEAKER_VERBS = '(?:said|asked|replied|answered|whispered|shouted|yelled|muttered|called|insisted|wondered|exclaimed|continued|added|cried|snapped|growled|murmured|breathed)';
 const SPEAKER_NAME = "([A-Z][A-Za-z'’-]*(?:\\s+[A-Z][A-Za-z'’-]*){0,2})";
+const NON_SPEAKER_NAMES = new Set([
+  'i', 'me', 'my', 'mine', 'we', 'us', 'our', 'ours', 'you', 'your', 'yours',
+  'he', 'him', 'his', 'she', 'her', 'hers', 'they', 'them', 'their', 'theirs',
+  'it', 'its', 'someone', 'somebody', 'everyone', 'everybody', 'nobody', 'no-one',
+  'the-man', 'the-woman', 'the-boy', 'the-girl', 'the-voice',
+]);
 
 /**
  * Best-effort local attribution. It deliberately only accepts capitalized
  * names next to a dialogue verb; uncertain text gets a deterministic paragraph
  * stable attribution instead of changing voices between sentences.
  */
-export function inferSpeakerId(text: string, dialogue: boolean, fallback: string | null = null): string | null {
-  if (!dialogue) return null;
+function explicitSpeakerMention(text: string): string | null | undefined {
   const patterns = [
+    // “said George”, “asked George”, and “said George Smith”
     new RegExp(`${SPEAKER_VERBS}\\s+(?:the\\s+)?${SPEAKER_NAME}\\b`),
+    // “George said” and “George asked”
     new RegExp(`${SPEAKER_NAME}\\s+${SPEAKER_VERBS}\\b`),
   ];
   for (const pattern of patterns) {
     const match = pattern.exec(text);
-    if (match?.[1]) {
-      return match[1].trim().toLocaleLowerCase().replace(/\\s+/g, '-');
-    }
+    if (!match?.[1]) continue;
+    const candidate = normalizeSpeakerId(match[1]);
+    // undefined means no attribution was found; null means an attribution
+    // was found but it was a pronoun (“I said”, “me”, etc.). That distinction
+    // prevents a first-person line from inheriting the previous character.
+    return candidate && !NON_SPEAKER_NAMES.has(candidate) ? candidate : null;
   }
-  return fallback;
+  return undefined;
+}
+
+export function inferSpeakerId(text: string, dialogue: boolean, fallback: string | null = null): string | null {
+  if (!dialogue) return null;
+  const mentioned = explicitSpeakerMention(text);
+  return mentioned === undefined || mentioned === null ? (mentioned === null ? null : fallback) : mentioned;
 }
 
 /** Exported helper used by hosts that want to show/confirm detected speakers. */
 export function normalizeSpeakerId(value: string): string {
-  return value.trim().toLocaleLowerCase().replace(/\s+/g, '-');
+  return value
+    .trim()
+    .replace(/[’']/g, "'")
+    // George and George's are the same character reference, while George and
+    // Georges remain different exact names rather than being fuzzy-merged.
+    .replace(/'s$/i, '')
+    .replace(/[^A-Za-z0-9' -]+/g, ' ')
+    .replace(/\s+/g, '-')
+    .toLocaleLowerCase();
 }
 
 function assignSpeakerIds(sentences: Sentence[]): Sentence[] {
@@ -72,14 +96,15 @@ function assignSpeakerIds(sentences: Sentence[]): Sentence[] {
     // This is intentionally conservative about changing identity: a speaker
     // stays assigned until another explicit dialogue tag names someone else.
     if (!sentence.dialogue) return { ...sentence, speakerId: null };
-    const explicit = inferSpeakerId(sentence.text, true);
-    if (explicit) activeSpeaker = explicit;
+    const mentioned = explicitSpeakerMention(sentence.text);
+    if (mentioned !== undefined) activeSpeaker = mentioned;
     return {
       ...sentence,
       // Once a speaker is recognized, subsequent unattributed dialogue keeps
-      // that identity until another explicit speaker tag is found. This makes
-      // the character-to-voice assignment persistent instead of random.
-      speakerId: explicit || activeSpeaker || null,
+      // that identity until another explicit speaker tag is found. Pronoun
+      // attributions intentionally clear it instead of inheriting a prior
+      // character's voice.
+      speakerId: mentioned !== undefined ? mentioned : activeSpeaker,
     };
   });
 }
@@ -87,6 +112,10 @@ function assignSpeakerIds(sentences: Sentence[]): Sentence[] {
 function assignBlockSpeakerHints(sentences: Sentence[], blocks: ContentBlock[]): Sentence[] {
   return sentences.map((sentence) => {
     if (!sentence.dialogue || sentence.speakerId) return sentence;
+    // Do not let a different sentence's attribution override an explicit
+    // pronoun attribution in this sentence (`I said...`, `me`, etc.). A block
+    // can contain several exchanges, so its hint is only a fallback.
+    if (explicitSpeakerMention(sentence.text) !== undefined) return sentence;
     const blockText = blocks[sentence.blockIndex]?.text ?? '';
     const attributed = inferSpeakerId(blockText, true);
     return attributed ? { ...sentence, speakerId: attributed } : sentence;

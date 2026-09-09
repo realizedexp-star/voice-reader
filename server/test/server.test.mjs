@@ -67,7 +67,7 @@ async function call(path, { method = 'GET', body, token } = {}) {
   });
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await res.json() : await res.arrayBuffer();
-  return { status: res.status, data };
+  return { status: res.status, data, headers: res.headers };
 }
 
 test('register → login → me roundtrip with bad-password rejection', async () => {
@@ -90,6 +90,14 @@ test('register → login → me roundtrip with bad-password rejection', async ()
   const me = await call('/api/auth/me', { token: login.data.token });
   assert.equal(me.status, 200);
   assert.equal(me.data.user.username, 'readerfan');
+
+  // Browser clients can use the HttpOnly session cookie without depending on
+  // localStorage or a JavaScript-readable token.
+  const cookie = login.headers.get('set-cookie');
+  assert.ok(cookie, 'login sets a durable HttpOnly session cookie');
+  const cookieMe = await fetch(base + '/api/auth/me', { headers: { cookie } });
+  assert.equal(cookieMe.status, 200);
+  assert.equal((await cookieMe.json()).user.username, 'readerfan');
 
   // A fresh server instance must still see accounts created by the previous
   // instance; this protects against losing the account between deploys/restarts.

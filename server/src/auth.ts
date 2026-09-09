@@ -104,7 +104,9 @@ export class AuthStore {
   async usernameForToken(token: string): Promise<string | null> {
     if (!token || token.length < 16) return null;
     const raw = await this.store.get(this.sessionKey(token));
-    return raw ?? null;
+    // A logged-out session is stored as an empty tombstone. Treat it as
+    // invalid rather than returning an empty username as an authenticated user.
+    return raw?.trim() ? raw : null;
   }
 
   async destroySession(token: string): Promise<void> {

@@ -34,6 +34,7 @@ const state = {
   browserVoices: [],
   story: null,             // StoryInfo
   storyUrl: null,
+  pdfChapters: {},         // imported PDF chapter URL -> annotated chapter
   chapter: null,           // annotated chapter
   chapterUrl: null,
   positions: {},           // storyKey -> SavedPosition
@@ -65,6 +66,7 @@ const state = {
   pendingChapterAdvance: false,
   pendingChapterFinish: null,
   wakeLock: null,
+  wakeLockRetryTimer: null,
   audioContextHintShown: false,
   mediaSessionReady: false,
   audioElement: null,
@@ -213,6 +215,7 @@ async function api(path, opts = {}) {
     res = await fetch(path, {
       method: opts.method || 'GET',
       headers,
+      credentials: 'same-origin',
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     });
   } catch (err) {
@@ -476,7 +479,6 @@ async function boot() {
   // browser audio session / Media Session APIs.
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
-  // global error nets -> nothing is ever silently dropped
   window.addEventListener('error', (e) => {
     if (e.message) reportError('page', e.error || new Error(e.message));
   });
@@ -490,44 +492,50 @@ async function boot() {
     if (document.visibilityState === 'hidden') void savePositionNow();
     handleVisibilityChange();
   });
+  // pageshow/focus are important on iOS and Android: returning from the lock
+  // screen does not always emit a normal visibility transition.
+  window.addEventListener('pageshow', handleVisibilityChange);
+  window.addEventListener('focus', handleVisibilityChange);
+
+  // Load local settings before the account check so a temporary network
+  // failure never leaves the UI without a usable reader configuration.
+  state.settings = mergeSettings(loadLocalSettings());
   await loadVoices();
   loadBrowserVoices();
 
   let tokenOk = false;
-  if (state.token) {
-    try {
-      const me = await api('/api/auth/me');
-      if (me.user) {
-        state.user = me.user;
-        tokenOk = true;
-        if (me.settings) {
-          state.settings = mergeSettings(me.settings);
-          persistSettings();
-        }
-        await loadSavedPositions();
-      } else {
-        state.token = null;
-        localStorage.removeItem('vr_token');
-        localStorage.removeItem('vr_user');
+  // The HttpOnly cookie is checked on every boot. The bearer token remains a
+  // compatibility path for older sessions and native hosts.
+  try {
+    const me = await api('/api/auth/me');
+    if (me.user) {
+      state.user = me.user;
+      tokenOk = true;
+      if (me.settings) {
+        state.settings = mergeSettings(me.settings);
+        persistSettings();
       }
-    } catch (err) {
-      // A temporary network outage must not turn a valid saved account into a
-      // guest session. Keep the token and cached identity; an explicit invalid
-      // session is already represented by the successful `{ user: null }`
-      // response above.
-      if (err instanceof ApiError && err.status === 0) {
-        try { state.user = JSON.parse(localStorage.getItem('vr_user') || 'null'); } catch { state.user = null; }
-        tokenOk = Boolean(state.user);
-      } else {
-        reportError('auth check', err);
-      }
+      await loadSavedPositions();
+    } else if (state.token) {
+      state.token = null;
+      localStorage.removeItem('vr_token');
+      localStorage.removeItem('vr_user');
+    }
+  } catch (err) {
+    // A temporary network outage must not turn a valid saved account into a
+    // guest session. Keep the token and cached identity until the server is
+    // reachable again.
+    if (err instanceof ApiError && err.status === 0) {
+      try { state.user = JSON.parse(localStorage.getItem('vr_user') || 'null'); } catch { state.user = null; }
+      tokenOk = Boolean(state.user);
+    } else {
+      reportError('auth check', err);
     }
   }
-  if (!tokenOk) state.user = null;
+  if (!tokenOk && !state.user) state.user = null;
 
-  state.settings = state.settings || mergeSettings(loadLocalSettings());
   loadLocalPositions();
-  state.view = tokenOk || !state.token ? 'home' : 'home';
+  state.view = 'home';
   render();
 }
 
@@ -539,6 +547,10 @@ async function loadVoices() {
   try {
     const data = await api('/api/voices');
     state.providers = data.providers || [];
+    // Do not silently change the user's selected voice while the provider list
+    // loads. Silent provider changes were the source of apparent random voice
+    // swaps. The settings drawer lets the user opt into a cloud audio provider
+    // when dependable lock-screen playback is needed.
   } catch (err) {
     reportError('loading voices', err);
     state.providers = [{ id: 'browser-speech', name: 'Browser voice', clientSide: true, available: true, needsCredentials: false, voices: [] }];
@@ -548,7 +560,9 @@ async function loadVoices() {
 function loadBrowserVoices() {
   if (!('speechSynthesis' in window)) return;
   const refresh = () => {
-    const vs = speechSynthesis.getVoices();
+    const vs = speechSynthesis.getVoices()
+      .filter((voice) => /^en(?:-|$)/i.test(voice.lang || ''))
+      .sort((a, b) => `${a.name}|${a.lang}`.localeCompare(`${b.name}|${b.lang}`));
     if (vs.length) {
       state.browserVoices = vs;
       if (state.chapter) {
@@ -863,7 +877,7 @@ function isChapterLike(url) {
 
 function pdfCacheKey(file) {
   return localFingerprint([
-    'pdf-v1', file.name, file.size, file.lastModified,
+    'pdf-v2-multi-chapter', file.name, file.size, file.lastModified,
     state.settings?.baseRate, state.settings?.expressiveness,
     state.settings?.dialogueShift, state.settings?.dialogueVoicing,
     state.settings?.emphasisOn, JSON.stringify(state.settings?.characterVoices || {}),
@@ -898,11 +912,30 @@ async function importPdf(file, button) {
       announce('Loaded the imported PDF from this device.');
     }
     const chapter = result.chapter;
-    if (!chapter?.sentences?.length) throw new ApiError(422, 'empty_content', 'No readable chapter text was found in that PDF.', false);
+    const importedChapters = Array.isArray(result.chapters) && result.chapters.length ? result.chapters : [chapter];
+    if (!chapter?.sentences?.length || !importedChapters.every((item) => item?.sentences?.length)) {
+      throw new ApiError(422, 'empty_content', 'No readable chapter text was found in that PDF.', false);
+    }
     stopPlayback();
     state.sourceMode = 'pdf';
     state.storyUrl = null;
-    state.story = { url: chapter.url, site: 'pdf', title: chapter.storyTitle, author: chapter.author, chapters: [], totalChapters: null, page: 1, hasMore: false, nextPageUrl: null };
+    state.pdfChapters = Object.fromEntries(importedChapters.map((item) => [item.url, item]));
+    state.story = {
+      url: chapter.url,
+      site: 'pdf',
+      title: chapter.storyTitle,
+      author: chapter.author,
+      chapters: importedChapters.map((item, index) => ({
+        url: item.url,
+        label: item.title || `Chapter ${index + 1}`,
+        title: item.title || `Chapter ${index + 1}`,
+        number: index + 1,
+      })),
+      totalChapters: importedChapters.length,
+      page: 1,
+      hasMore: false,
+      nextPageUrl: null,
+    };
     state.chapter = chapter;
     state.chapterUrl = chapter.url;
     state.currentIndex = 0;
@@ -947,6 +980,8 @@ function chapterLabel(url) {
   if (m1) return `Chapter ${m1[2]}`;
   const m2 = /chapter-(\d+)/.exec(url);
   if (m2) return `Chapter ${m2[1]}`;
+  const m3 = /#chapter-(\d+)/i.exec(url);
+  if (m3) return `Chapter ${m3[1]}`;
   return 'Next chapter';
 }
 
@@ -979,7 +1014,7 @@ function renderStoryArea(area) {
           <h2>${esc(story.title || 'Story')}</h2>
           ${story.author ? `<div class="sub">by ${esc(story.author)}</div>` : ''}
           <div class="story-badges">
-            <span class="badge green">${story.site === 'royalroad' ? 'Royal Road' : 'Novel Phoenix'}</span>
+            <span class="badge green">${story.site === 'royalroad' ? 'Royal Road' : story.site === 'novelphoenix' ? 'Novel Phoenix' : 'Uploaded PDF'}</span>
             <span class="badge">${story.totalChapters != null ? story.totalChapters + ' chapters' : story.chapters.length + ' chapters shown'}</span>
             ${resumed ? `<span class="badge green">● resumed</span>` : ''}
           </div>
@@ -1051,7 +1086,10 @@ async function openChapter(url, opts = {}) {
   const holder = $('#reader-holder');
   if (holder) holder.innerHTML = `<div class="story-loading"><div class="spinner"></div><p>Fetching ${esc(chapterLabel(url))}…</p></div>`;
   try {
-    const data = await fetchChapterData(url);
+    const data = String(url).startsWith('pdf://')
+      ? { chapter: state.pdfChapters[url] }
+      : await fetchChapterData(url);
+    if (!data.chapter) throw new ApiError(404, 'pdf_chapter_missing', 'This imported PDF chapter is no longer available. Import the PDF again.', false);
     state.chapter = data.chapter;
     state.chapterUrl = data.chapter.url;
     ensureCharacterVoiceAssignments();
@@ -1158,6 +1196,7 @@ function renderReader() {
       <span class="seek-time" id="seek-duration">--:--</span>
     </div>
     <div class="sentence-block">${body.join('\n')}</div>
+    ${ch.nextChapterUrl ? `<div class="next-chapter-bottom"><button class="btn btn-green" id="btn-next-bottom">Next chapter <span aria-hidden="true">→</span></button></div>` : ''}
     ${speakers.length ? `<section class="character-voices card" aria-label="Character voice assignments">
       <div class="character-voices-head"><strong>Character voices</strong><span>Assignments stay fixed for this story.</span></div>
       <div class="character-voice-list">${speakers.map((id) => characterVoiceRow(id)).join('')}</div>
@@ -1168,6 +1207,8 @@ function renderReader() {
   $('#btn-back', holder).addEventListener('click', () => showHome());
   const bNext = $('#btn-next-ch', holder);
   if (bNext) bNext.addEventListener('click', () => openChapter(ch.nextChapterUrl, {}));
+  const bNextBottom = $('#btn-next-bottom', holder);
+  if (bNextBottom) bNextBottom.addEventListener('click', () => openChapter(ch.nextChapterUrl, {}));
   $('#btn-play', holder).addEventListener('click', togglePlay);
   $$('.character-voice-select', holder).forEach((sel) => sel.addEventListener('change', () => {
     assignCharacterVoice(sel.dataset.speaker, sel.value);
@@ -1296,6 +1337,7 @@ function browserVoiceForSentence(sentence) {
   const language = selected.languageCode || 'en-US';
   return state.browserVoices.find((voice) => voice.lang === language)
     || state.browserVoices.find((voice) => voice.lang?.split('-')[0] === language.split('-')[0])
+    || state.browserVoices[0]
     || null;
 }
 
@@ -1305,6 +1347,15 @@ function acquireWakeLock() {
     state.wakeLock = lock;
     lock.addEventListener('release', () => {
       if (state.wakeLock === lock) state.wakeLock = null;
+      // Android can release a lock during an audio-route change without a
+      // visibility event. Retry only while the page is visible and playback
+      // is still intentional; never create a background wake-lock loop.
+      if (state.playing && !state.paused && document.visibilityState === 'visible' && !state.wakeLockRetryTimer) {
+        state.wakeLockRetryTimer = setTimeout(() => {
+          state.wakeLockRetryTimer = null;
+          acquireWakeLock();
+        }, 700);
+      }
     });
   }).catch(() => {
     // Wake Lock is optional; real audio should still continue in the background.
@@ -1312,6 +1363,10 @@ function acquireWakeLock() {
 }
 
 function releaseWakeLock() {
+  if (state.wakeLockRetryTimer) {
+    clearTimeout(state.wakeLockRetryTimer);
+    state.wakeLockRetryTimer = null;
+  }
   const lock = state.wakeLock;
   state.wakeLock = null;
   if (lock) void lock.release().catch(() => {});
@@ -1371,12 +1426,26 @@ function ensureCharacterVoiceAssignments() {
   // Persist an assignment the first time a speaker is recognized. Sorting the
   // list before hashing means OS/browser voice enumeration order can never
   // make a character jump to a different voice between sessions.
-  for (const speakerId of detectedSpeakers()) {
+  const used = new Set();
+  const orderedSpeakers = detectedSpeakers().slice().sort((a, b) => String(a).localeCompare(String(b)));
+  for (const speakerId of orderedSpeakers) {
     const mapped = state.settings.characterVoices?.[speakerId];
-    if (mapped && mapped.providerId === state.settings.ttsProviderId && voices.some((voice) => voice.id === mapped.id)) continue;
-    const voice = voices[stableVoiceIndex(speakerId, voices.length)];
+    if (mapped && mapped.providerId === state.settings.ttsProviderId && voices.some((voice) => voice.id === mapped.id) && !used.has(mapped.id)) {
+      used.add(mapped.id);
+      continue;
+    }
+    const start = stableVoiceIndex(speakerId, voices.length);
+    let voice = null;
+    for (let offset = 0; offset < voices.length; offset++) {
+      const candidate = voices[(start + offset) % voices.length];
+      if (!used.has(candidate.id) || used.size >= voices.length) {
+        voice = candidate;
+        break;
+      }
+    }
     if (voice) {
       state.settings.characterVoices[speakerId] = { ...voice };
+      used.add(voice.id);
       changed = true;
     }
   }
@@ -1824,6 +1893,9 @@ function disposeServerAudio() {
     audio.onpause = null;
     audio.onended = null;
     audio.onerror = null;
+    audio.onstalled = null;
+    audio.onwaiting = null;
+    audio.onabort = null;
     audio.pause();
     audio.removeAttribute('src');
     audio.load();
@@ -1849,6 +1921,7 @@ async function speakServerAudio(s) {
           'Content-Type': 'application/json',
           ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}),
         },
+        credentials: 'same-origin',
         body: JSON.stringify({
           sentence: s,
           chapterUrl: state.chapter?.url,
@@ -1943,10 +2016,37 @@ async function speakServerAudio(s) {
       releaseWakeLock();
       nextSentenceAuto();
     };
+    const recoverAudio = () => {
+      if (state.stopped || state.userPaused || state.serverAudio !== audio || audio.ended) return;
+      if (state.audioRecoveryTimer) return;
+      if (state.audioRecoveryAttempts >= 3) {
+        state.paused = true;
+        updatePlayBtn();
+        updateMediaSession();
+        announce('Playback was interrupted. Tap Play to continue.');
+        return;
+      }
+      state.audioRecoveryAttempts += 1;
+      state.audioRecoveryTimer = setTimeout(() => {
+        state.audioRecoveryTimer = null;
+        if (state.stopped || state.userPaused || state.serverAudio !== audio || audio.ended) return;
+        audio.play().then(() => {
+          state.paused = false;
+          state.audioRecoveryAttempts = 0;
+          updatePlayBtn();
+          updateMediaSession();
+        }).catch(() => recoverAudio());
+      }, 500 * state.audioRecoveryAttempts);
+    };
+    audio.onstalled = recoverAudio;
+    audio.onwaiting = recoverAudio;
+    audio.onabort = recoverAudio;
     audio.onerror = () => {
       if (state.stopped || token !== state.speakToken || state.serverAudio !== audio) return;
-      reportError('audio playback', new Error('Could not play the synthesized audio. Try the browser voice or retry this sentence.'));
-      stopPlayback();
+      recoverAudio();
+      if (state.audioRecoveryAttempts >= 3) {
+        reportError('audio playback', new Error('Could not play the synthesized audio. Try the browser voice or retry this sentence.'));
+      }
     };
     if (state.paused || state.userPaused) {
       // Keep this flag until the user resumes. The audio element already
@@ -2022,7 +2122,10 @@ async function handleChapterEnd() {
     }
     state.pendingChapterAdvance = false;
     try {
-      const data = await fetchChapterData(ch.nextChapterUrl);
+      const data = String(ch.nextChapterUrl).startsWith('pdf://')
+        ? { chapter: state.pdfChapters[ch.nextChapterUrl] }
+        : await fetchChapterData(ch.nextChapterUrl);
+      if (!data.chapter) throw new ApiError(404, 'pdf_chapter_missing', 'The next imported PDF chapter is unavailable. Import the PDF again.', false);
       if (state.stopped) return;
       state.chapter = data.chapter;
       state.chapterUrl = data.chapter.url;

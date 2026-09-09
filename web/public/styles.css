@@ -639,6 +639,20 @@ a { color: var(--blue-600); }
   border-radius: var(--radius-md); background: linear-gradient(135deg, rgba(16, 37, 59, 0.95), rgba(13, 43, 43, 0.95));
   color: var(--ink-2); font-weight: 700;
 }
+.next-chapter-bottom {
+  display: flex;
+  justify-content: center;
+  margin: 28px 0 34px;
+  padding: 18px 0;
+  border-top: 1px solid var(--line);
+}
+.next-chapter-bottom .btn {
+  min-width: min(100%, 260px);
+  min-height: 52px;
+  justify-content: center;
+  font-size: 15px;
+  box-shadow: 0 8px 22px rgba(16, 185, 129, 0.2);
+}
 
 .empty-state { padding: 60px 20px; text-align: center; color: var(--muted); }
 .empty-state .big { font-size: 42px; margin-bottom: 10px; }

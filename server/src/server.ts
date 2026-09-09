@@ -34,7 +34,7 @@ import {
   type ReaderSettings,
 } from '@voice-reader/core';
 import { AuthStore } from './auth.js';
-import { extractPdfChapter } from './pdf.js';
+import { extractPdfBook } from './pdf.js';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -139,14 +139,26 @@ function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
-function json(res: ServerResponse, status: number, body: unknown): void {
+function json(res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string | string[]> = {}): void {
   const data = JSON.stringify(body);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
+    ...extraHeaders,
   });
   res.end(data);
+}
+
+const SESSION_COOKIE = 'vr_session';
+const SESSION_MAX_AGE = 30 * 24 * 60 * 60;
+
+function sessionCookie(token: string): string {
+  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Max-Age=${SESSION_MAX_AGE}; Path=/; HttpOnly; SameSite=Lax`;
+}
+
+function clearedSessionCookie(): string {
+  return `${SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax`;
 }
 
 function error(res: ServerResponse, err: unknown): void {
@@ -321,7 +333,7 @@ export class VoiceReaderServer {
       const user = await this.auth.register(String(username ?? ''), String(password ?? ''));
       const token = await this.auth.createSession(user.username);
       this.logger(`registered ${user.username}`);
-      json(res, 201, { user: { username: user.username }, token });
+      json(res, 201, { user: { username: user.username }, token }, { 'set-cookie': sessionCookie(token) });
       return;
     }
 
@@ -336,14 +348,13 @@ export class VoiceReaderServer {
         throw new ApiError(401, 'invalid_credentials', 'Incorrect username or password.');
       }
       const token = await this.auth.createSession(user.username);
-      json(res, 200, { user: { username: user.username }, token });
+      json(res, 200, { user: { username: user.username }, token }, { 'set-cookie': sessionCookie(token) });
       return;
     }
 
     if (path === '/api/auth/logout' && method === 'POST') {
-      const token = bearer(req);
-      if (token) await this.auth.destroySession(token);
-      json(res, 200, { ok: true });
+      for (const token of authTokens(req)) await this.auth.destroySession(token);
+      json(res, 200, { ok: true }, { 'set-cookie': clearedSessionCookie() });
       return;
     }
 
@@ -493,7 +504,7 @@ export class VoiceReaderServer {
       }
       const mergedSettings = mergeReaderSettings(payload.settings ?? {});
       try {
-        const result = await extractPdfChapter(bytes, String(payload.filename ?? 'Uploaded book.pdf'), mergedSettings);
+        const result = await extractPdfBook(bytes, String(payload.filename ?? 'Uploaded book.pdf'), mergedSettings);
         json(res, 200, result);
       } catch (err) {
         error(res, err);
@@ -645,9 +656,14 @@ export class VoiceReaderServer {
   }
 
   private async currentUser(req: IncomingMessage): Promise<string | null> {
-    const token = bearer(req);
-    if (!token) return null;
-    return this.auth.usernameForToken(token);
+    // Try both credentials so an expired cookie cannot mask a still-valid
+    // compatibility bearer token, and an old localStorage token cannot break a
+    // newer cookie session.
+    for (const token of authTokens(req)) {
+      const username = await this.auth.usernameForToken(token);
+      if (username) return username;
+    }
+    return null;
   }
 
   private async serveStatic(path: string, res: ServerResponse): Promise<void> {
@@ -684,9 +700,26 @@ export class VoiceReaderServer {
   }
 }
 
-function bearer(req: IncomingMessage): string | null {
+function authTokens(req: IncomingMessage): string[] {
+  const tokens: string[] = [];
+  // Cookie first for browser sessions, then bearer for native/legacy clients.
+  for (const pair of req.headers.cookie?.split(';') ?? []) {
+    const [name, ...parts] = pair.trim().split('=');
+    if (name !== SESSION_COOKIE) continue;
+    const value = parts.join('=').trim();
+    try {
+      const token = decodeURIComponent(value);
+      if (token) tokens.push(token);
+    } catch {
+      if (value) tokens.push(value);
+    }
+  }
   const h = req.headers.authorization;
-  if (!h) return null;
-  const m = /^Bearer\s+(.+)$/i.exec(h);
-  return m?.[1]?.trim() ?? null;
+  const m = h ? /^Bearer\s+(.+)$/i.exec(h) : null;
+  if (m?.[1]?.trim() && !tokens.includes(m[1].trim())) tokens.push(m[1].trim());
+  return tokens;
+}
+
+function bearer(req: IncomingMessage): string | null {
+  return authTokens(req)[0] ?? null;
 }

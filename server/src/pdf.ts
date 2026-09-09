@@ -1,11 +1,10 @@
 /**
  * PDF import for the third input mode.
  *
- * PDF files are treated as local user content: they are parsed in memory,
- * never fetched from a URL, and are only returned to the requesting browser.
- * The importer skips cover/front matter and table-of-contents pages, then
- * starts narration at the first word after the first substantial chapter
- * heading. It imports that first chapter only.
+ * PDFs are parsed in memory and are never fetched from a URL. The importer
+ * ignores front matter/table-of-contents material, finds every substantial
+ * chapter heading, and returns a linked chapter list so the normal player can
+ * move through the whole book.
  */
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { Chapter, ContentBlock, ReaderSettings } from '@voice-reader/core';
@@ -20,6 +19,12 @@ const FRONT_MATTER = /^(?:copyright|published|all rights reserved|dedication|ack
 interface PageText {
   pageNumber: number;
   text: string;
+}
+
+interface ChapterMarker {
+  pageIndex: number;
+  lineIndex: number;
+  title: string;
 }
 
 function itemString(item: unknown): string {
@@ -39,8 +44,6 @@ function pageTextFromItems(items: unknown[]): string {
     return { raw, x, y, index, hasEol };
   }).filter((item) => item.raw.trim());
   if (!positioned.length) return '';
-  // Some producers omit coordinates but expose PDF.js's hasEOL marker. Keep
-  // those logical lines instead of flattening a whole page into one sentence.
   if (new Set(positioned.map((item) => item.y)).size < 2) {
     return positioned.map((item) => item.raw.trim() + (item.hasEol ? '\n' : ' ')).join('').trim();
   }
@@ -63,7 +66,15 @@ function cleanLine(line: string): string {
 }
 
 function linesOf(text: string): string[] {
-  return text.split(/\r?\n/).map(cleanLine).filter(Boolean);
+  // PDF text items are sometimes returned as one long line even when the
+  // source visibly has separate headings. Split before chapter headings so a
+  // contents entry and the real heading can be evaluated independently.
+  const withHeadingBreaks = text
+    .replace(/\s+(?=(?:chapter|ch\.)\s+(?:[0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b)/gi, '\n')
+    // Text-only PDFs often omit line endings after a heading. Preserve the
+    // first body word instead of swallowing it into the heading title.
+    .replace(/^(\s*(?:chapter|ch\.)\s+(?:[0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten))(\s+[A-Z][a-z])/gim, '$1\n$2');
+  return withHeadingBreaks.split(/\r?\n/).map(cleanLine).filter(Boolean);
 }
 
 function looksLikeTocPage(text: string): boolean {
@@ -77,30 +88,6 @@ function looksLikeTocPage(text: string): boolean {
 
 function isChapterHeading(line: string): boolean {
   return CHAPTER_HEADING.test(cleanLine(line));
-}
-
-function chooseFirstChapter(pages: PageText[]): { pageIndex: number; lineIndex: number } | null {
-  const candidates: Array<{ pageIndex: number; lineIndex: number; score: number }> = [];
-  for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
-    const pageLines = linesOf(pages[pageIndex]!.text);
-    const toc = looksLikeTocPage(pages[pageIndex]!.text);
-    for (let lineIndex = 0; lineIndex < pageLines.length; lineIndex++) {
-      const line = pageLines[lineIndex]!;
-      if (!isChapterHeading(line) || FRONT_MATTER.test(line)) continue;
-      if (toc && /\.{3,}\s*\d+\s*$/.test(line)) continue;
-      const samePage = pageLines.slice(lineIndex + 1).join(' ');
-      const following = pages.slice(pageIndex + 1, pageIndex + 3).map((p) => p.text).join(' ');
-      const bodyChars = `${samePage} ${following}`.replace(/\b(?:chapter|part)\s+[^ ]+/gi, '').length;
-      if (bodyChars < 80) continue;
-      // Earliest non-TOC chapter wins; Chapter 1 is only a tie-breaker.
-      const score = (toc ? -10000 : 0) - pageIndex * 10 - lineIndex * 0.01
-        + (/(?:chapter|ch\.)\s*(?:1|i)\b/i.test(line) ? 1 : 0);
-      candidates.push({ pageIndex, lineIndex, score });
-    }
-  }
-  candidates.sort((a, b) => b.score - a.score);
-  const best = candidates[0];
-  return best ? { pageIndex: best.pageIndex, lineIndex: best.lineIndex } : null;
 }
 
 function removeLikelyHeadersAndFooters(pages: PageText[]): PageText[] {
@@ -127,11 +114,59 @@ function stablePdfId(bytes: Uint8Array): string {
   return `${bytes.length}:${(hash >>> 0).toString(16)}`;
 }
 
-export async function extractPdfChapter(bytes: Uint8Array, filename: string, settings: ReaderSettings) {
+function chapterMarkers(pages: PageText[]): ChapterMarker[] {
+  const markers: ChapterMarker[] = [];
+  for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
+    const pageLines = linesOf(pages[pageIndex]!.text);
+    const toc = looksLikeTocPage(pages[pageIndex]!.text);
+    for (let lineIndex = 0; lineIndex < pageLines.length; lineIndex++) {
+      const title = pageLines[lineIndex]!;
+      if (!isChapterHeading(title) || FRONT_MATTER.test(title)) continue;
+      // TOC entries are normally dotted/page-number lines. Actual chapter
+      // headings on a page that also contains a contents label are retained
+      // when they are followed by real prose.
+      if (toc && /(?:\.{3,}\s*\d+|\s+page\s+\d+)$/i.test(title)) continue;
+      markers.push({ pageIndex, lineIndex, title });
+    }
+  }
+  return markers;
+}
+
+function sliceMarkerLines(pages: PageText[], marker: ChapterMarker, next: ChapterMarker | undefined): string[] {
+  const lines: string[] = [];
+  for (let pageIndex = marker.pageIndex; pageIndex < pages.length; pageIndex++) {
+    if (next && pageIndex > next.pageIndex) break;
+    const pageLines = linesOf(pages[pageIndex]!.text);
+    const start = pageIndex === marker.pageIndex ? marker.lineIndex + 1 : 0;
+    const end = next && pageIndex === next.pageIndex ? next.lineIndex : pageLines.length;
+    lines.push(...pageLines.slice(start, end));
+  }
+  return lines;
+}
+
+function substantialMarkers(pages: PageText[], candidates: ChapterMarker[]): ChapterMarker[] {
+  return candidates.filter((marker, index) => {
+    const body = sliceMarkerLines(pages, marker, candidates[index + 1]).join(' ');
+    return body.replace(/\s+/g, ' ').trim().length >= 80;
+  });
+}
+
+function pdfChapterUrl(bookId: string, filename: string, index: number): string {
+  return `pdf://${encodeURIComponent(bookId)}/${encodeURIComponent(filename || 'book.pdf')}#chapter-${index + 1}`;
+}
+
+export interface PdfBookResult {
+  chapter: Awaited<ReturnType<typeof processChapter>>;
+  chapters: Awaited<ReturnType<typeof processChapter>>[];
+  pageCount: number;
+  firstChapter: string;
+}
+
+/** Extract the complete readable book, starting after the first real heading. */
+export async function extractPdfBook(bytes: Uint8Array, filename: string, settings: ReaderSettings): Promise<PdfBookResult> {
   if (!bytes.length) throw new Error('The uploaded PDF is empty.');
   const id = stablePdfId(bytes);
-  const parseBytes = new Uint8Array(bytes);
-  const loadingTask = getDocument({ data: parseBytes, useSystemFonts: true });
+  const loadingTask = getDocument({ data: new Uint8Array(bytes), useSystemFonts: true });
   const pdf = await loadingTask.promise;
   try {
     if (pdf.numPages > MAX_PDF_PAGES) throw new Error(`This PDF has too many pages (${pdf.numPages}). Choose a book under ${MAX_PDF_PAGES} pages.`);
@@ -148,47 +183,45 @@ export async function extractPdfChapter(bytes: Uint8Array, filename: string, set
     }
 
     const pages = removeLikelyHeadersAndFooters(rawPages);
-    const marker = chooseFirstChapter(pages);
-    if (!marker) {
+    const candidates = chapterMarkers(pages);
+    const markers = substantialMarkers(pages, candidates);
+    if (!markers.length) {
       throw new Error('No substantial chapter heading was found in this PDF. The file may be scanned images or use an unusual chapter format.');
     }
 
-    const firstPageLines = linesOf(pages[marker.pageIndex]!.text);
-    const title = firstPageLines[marker.lineIndex] || 'First chapter';
-    const contentLines: string[] = [];
-    let finished = false;
-    for (let pageIndex = marker.pageIndex; pageIndex < pages.length && !finished; pageIndex++) {
-      const pageLines = linesOf(pages[pageIndex]!.text);
-      const start = pageIndex === marker.pageIndex ? marker.lineIndex + 1 : 0;
-      for (let lineIndex = start; lineIndex < pageLines.length; lineIndex++) {
-        const line = pageLines[lineIndex]!;
-        if (contentLines.length > 0 && isChapterHeading(line)) {
-          finished = true;
-          break;
-        }
-        contentLines.push(line);
-      }
-    }
-
-    const fullText = contentLines.join(' ').replace(/\s+/g, ' ').trim();
-    if (fullText.length < 80) {
-      throw new Error('The first chapter did not contain enough readable text. This may be a scanned/image-only PDF.');
-    }
-
+    const bookId = hashString(id);
+    const safeName = filename || 'book.pdf';
+    const chapters: PdfBookResult['chapters'] = [];
+    for (let index = 0; index < markers.length; index++) {
+      const marker = markers[index]!;
+      const next = markers[index + 1];
+      const contentLines = sliceMarkerLines(pages, marker, next);
+      const fullText = contentLines.join(' ').replace(/\s+/g, ' ').trim();
+      if (fullText.length < 80) continue;
       const chapter: Chapter = {
-      url: `pdf://${hashString(id)}/${encodeURIComponent(filename || 'book.pdf')}`,
-      site: 'pdf',
-      title,
-      storyTitle: filename.replace(/\.pdf$/i, '') || 'Uploaded PDF',
-      author: null,
-      nextChapterUrl: null,
-      fetchedAt: new Date().toISOString(),
-      blocks: [{ kind: 'paragraph', text: fullText, emphasis: false } satisfies ContentBlock],
-      rawHtmlHash: hashString(id),
-    };
-    const annotated = await processChapter(chapter, { settings });
-    return { chapter: annotated, pageCount: pdf.numPages, firstChapter: title };
+        url: pdfChapterUrl(bookId, safeName, chapters.length),
+        site: 'pdf',
+        title: marker.title,
+        storyTitle: safeName.replace(/\.pdf$/i, '') || 'Uploaded PDF',
+        author: null,
+        nextChapterUrl: null,
+        fetchedAt: new Date().toISOString(),
+        blocks: [{ kind: 'paragraph', text: fullText, emphasis: false } satisfies ContentBlock],
+        rawHtmlHash: hashString(`${id}:${chapters.length}:${marker.title}`),
+      };
+      chapters.push(await processChapter(chapter, { settings }));
+    }
+    if (!chapters.length) throw new Error('The PDF chapters did not contain enough readable text. This may be a scanned/image-only PDF.');
+    for (let index = 0; index < chapters.length - 1; index++) {
+      chapters[index] = { ...chapters[index]!, nextChapterUrl: chapters[index + 1]!.url };
+    }
+    return { chapter: chapters[0]!, chapters, pageCount: pdf.numPages, firstChapter: chapters[0]!.title };
   } finally {
     await pdf.destroy();
   }
+}
+
+/** Backwards-compatible single-chapter facade for existing integrations. */
+export async function extractPdfChapter(bytes: Uint8Array, filename: string, settings: ReaderSettings) {
+  return extractPdfBook(bytes, filename, settings);
 }

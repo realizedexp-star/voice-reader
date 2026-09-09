@@ -57,6 +57,12 @@ test('dialogue attribution is stable when a speaker is named', () => {
   assert.equal(inferSpeakerId('"Hello there."', true, 'dialogue-unknown'), 'dialogue-unknown');
 });
 
+test('speaker identity keeps exact names distinct and ignores first-person pronouns', () => {
+  assert.equal(inferSpeakerId('"Go," said George.', true), 'george');
+  assert.equal(inferSpeakerId('"Go," said Georges.', true), 'georges');
+  assert.equal(inferSpeakerId('"I said nothing."', true, 'george'), null);
+});
+
 test('unattributed dialogue keeps one stable pitch tint', () => {
   const settings = defaultSettings;
   const st = state();

@@ -33,3 +33,15 @@ test('PDF import skips contents and starts with first chapter words', async () =
   assert.match(result.chapter.sentences[0].text, /^A substantial opening paragraph/);
   assert.doesNotMatch(result.chapter.sentences[0].text, /Table of Contents|Chapter 1/);
 });
+
+test('PDF import returns every substantial chapter and links them for Next chapter', async () => {
+  const first = 'The first chapter has enough readable prose to pass the importer and should remain available from the first word onward.';
+  const second = 'The second chapter also has enough readable prose to become a separate chapter in the imported book and continue playback.';
+  const bytes = onePagePdf(['Chapter 1', first, 'Chapter 2', second]);
+  const result = await extractPdfChapter(bytes, 'multi.pdf', defaultSettings);
+  assert.equal(result.chapters.length, 2);
+  assert.equal(result.chapters[0].title, 'Chapter 1');
+  assert.equal(result.chapters[1].title, 'Chapter 2');
+  assert.equal(result.chapter.nextChapterUrl, result.chapters[1].url);
+  assert.match(result.chapters[1].sentences[0].text, /^The second chapter/);
+});
