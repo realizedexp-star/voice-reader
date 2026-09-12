@@ -34,6 +34,14 @@ test('PDF import skips contents and starts with first chapter words', async () =
   assert.doesNotMatch(result.chapter.sentences[0].text, /Table of Contents|Chapter 1/);
 });
 
+test('PDF import recognizes long written chapter numbers used by the sample book', async () => {
+  const body = 'This chapter has enough readable prose to prove that written chapter numbers beyond ten are real chapter headings and should be retained in the imported book.';
+  const bytes = onePagePdf(['Chapter Twenty-Five', body]);
+  const result = await extractPdfChapter(bytes, 'long-numbered.pdf', defaultSettings);
+  assert.deepEqual(result.chapters.map((chapter) => chapter.title), ['Chapter Twenty-Five']);
+  assert.match(result.chapter.sentences[0].text, /^This chapter has enough readable prose/);
+});
+
 test('PDF import returns every substantial chapter and links them for Next chapter', async () => {
   const first = 'The first chapter has enough readable prose to pass the importer and should remain available from the first word onward.';
   const second = 'The second chapter also has enough readable prose to become a separate chapter in the imported book and continue playback.';

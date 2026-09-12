@@ -12,7 +12,9 @@ import { hashString, processChapter } from '@voice-reader/core';
 
 const MAX_PDF_PAGES = 500;
 const MAX_EXTRACTED_TEXT = 8 * 1024 * 1024;
-const CHAPTER_HEADING = /^(?:(?:chapter|ch\.)\s+(?:[0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)(?:\s*[-:.–—]\s*.*)?|(?:prologue|epilogue|foreword|preface|introduction|part\s+(?:one|1|i))\b.*)$/i;
+const CHAPTER_NUMBER = '(?:[0-9]+|[ivxlcdm]+|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?)';
+const CHAPTER_PREFIX = `(?:chapter|ch\\.)\\s+${CHAPTER_NUMBER}`;
+const CHAPTER_HEADING = new RegExp(`^(?:(?:${CHAPTER_PREFIX})(?:(?:\\s*[-:.–—]\\s*.*)|(?:\\s+.+))?|(?:prologue|epilogue|interlude|foreword|preface|introduction)\\b.*|part\\s+${CHAPTER_NUMBER}\\b.*)$`, 'i');
 const TOC_MARKER = /\b(?:table\s+of\s+contents|contents|index)\b/i;
 const FRONT_MATTER = /^(?:copyright|published|all rights reserved|dedication|acknowledg(?:e)?ments|also by|about the author|title page|isbn)\b/i;
 
@@ -58,7 +60,7 @@ function pageTextFromItems(items: unknown[]): string {
     .sort(([a], [b]) => b - a)
     .map(([, row]) => row.sort((a, b) => a.x - b.x || a.index - b.index).map((item) => item.raw.trim()).join(' '))
     .join('\n')
-    .replace(/\s+(?=(?:Chapter|Ch\.)\s+[0-9ivxlcdm]+\b)/gi, '\n');
+    .replace(/\s+(?=(?:Chapter|Ch\.)\s+(?:[0-9ivxlcdm]+|[a-z]+(?:[- ]+[a-z]+)?)\b)/gi, '\n');
 }
 
 function cleanLine(line: string): string {
@@ -69,11 +71,13 @@ function linesOf(text: string): string[] {
   // PDF text items are sometimes returned as one long line even when the
   // source visibly has separate headings. Split before chapter headings so a
   // contents entry and the real heading can be evaluated independently.
+  const headingBreak = new RegExp(`\\s+(?=(?:${CHAPTER_PREFIX})\\b)`, 'gi');
+  const headingAndBodyBreak = new RegExp(`^(\\s*(?:${CHAPTER_PREFIX}))(\\s+[A-Z][a-z])`, 'gim');
   const withHeadingBreaks = text
-    .replace(/\s+(?=(?:chapter|ch\.)\s+(?:[0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b)/gi, '\n')
+    .replace(headingBreak, '\n')
     // Text-only PDFs often omit line endings after a heading. Preserve the
     // first body word instead of swallowing it into the heading title.
-    .replace(/^(\s*(?:chapter|ch\.)\s+(?:[0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten))(\s+[A-Z][a-z])/gim, '$1\n$2');
+    .replace(headingAndBodyBreak, '$1\n$2');
   return withHeadingBreaks.split(/\r?\n/).map(cleanLine).filter(Boolean);
 }
 
@@ -82,8 +86,12 @@ function looksLikeTocPage(text: string): boolean {
   const lines = linesOf(text);
   if (lines.length < 4) return false;
   const headingLines = lines.filter((line) => CHAPTER_HEADING.test(line));
+  const numberedEntries = lines.filter((line) => /^\d{1,3}\.\s+\S/.test(line));
   const leaderLines = lines.filter((line) => /\.{3,}\s*\d+\s*$/.test(line) || /\s\d{1,4}$/.test(line));
-  return headingLines.length >= 3 || leaderLines.length >= 3;
+  // Some generated books put the contents heading on the previous page. A
+  // dense run of `1. Title`, `2. Title`, ... entries is still recognizable as
+  // contents even without the word "Contents" on the current page.
+  return headingLines.length >= 3 || numberedEntries.length >= 3 || leaderLines.length >= 3;
 }
 
 function isChapterHeading(line: string): boolean {
@@ -122,10 +130,12 @@ function chapterMarkers(pages: PageText[]): ChapterMarker[] {
     for (let lineIndex = 0; lineIndex < pageLines.length; lineIndex++) {
       const title = pageLines[lineIndex]!;
       if (!isChapterHeading(title) || FRONT_MATTER.test(title)) continue;
-      // TOC entries are normally dotted/page-number lines. Actual chapter
-      // headings on a page that also contains a contents label are retained
-      // when they are followed by real prose.
-      if (toc && /(?:\.{3,}\s*\d+|\s+page\s+\d+)$/i.test(title)) continue;
+      if (toc) {
+        const nextLine = pageLines[lineIndex + 1] ?? '';
+        const looksLikeIndexEntry = /(?:\.{3,}\s*\d+|\s+page\s+\d+)$/i.test(title);
+        const hasSubstantialBody = nextLine.length >= 40 && !isChapterHeading(nextLine);
+        if (looksLikeIndexEntry || !hasSubstantialBody) continue;
+      }
       markers.push({ pageIndex, lineIndex, title });
     }
   }
