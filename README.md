@@ -44,6 +44,7 @@ For dependable screen-lock/background playback, choose a configured cloud provid
 - **Google Cloud TTS**: set `GOOGLE_TTS_KEY` with the Text-to-Speech API enabled.
 - **ElevenLabs**: set `ELEVENLABS_API_KEY`; voice settings are applied server-side.
 - **PlayHT**: set `PLAYHT_API_KEY` and `PLAYHT_USER_ID`. The integration uses PlayHT's documented `/api/v2/tts/stream` endpoint and current prebuilt voice manifest IDs; set `PLAYHT_VOICE_ENGINE` only to an engine enabled for your account.
+- **Fish Audio**: set `FISH_AUDIO_API_KEY` (create keys at `https://fish.audio/app/api-keys/`). Synthesis posts to Fish Audio's documented `/v1/tts` endpoint, which sends the model as a `model` request header and returns raw MP3 bytes. Voices are Fish Audio model ids: a few public English narration voices ship built in, and `FISH_AUDIO_VOICES` adds your own as `modelId=Name` pairs separated by semicolons or newlines. `FISH_AUDIO_MODEL` selects the model (default `s2.1-pro`; `s2.1-pro-free` is the free tier). Fish Audio bills per million UTF-8 bytes of input text rather than per character, so its cost estimate is byte-based.
 
 Cloud credentials are provider-specific and cannot be safely invented or supplied by the app. If a provider test fails, its Settings error includes the provider response category; use the provider dashboard to confirm quota, API access, region, and voice permissions.
 
@@ -56,6 +57,7 @@ Copy `.env.example` to `.env` and fill in credentials from provider accounts you
 - Google Cloud TTS: `GOOGLE_TTS_KEY`
 - ElevenLabs: `ELEVENLABS_API_KEY`
 - PlayHT: `PLAYHT_API_KEY` and `PLAYHT_USER_ID`
+- Fish Audio: `FISH_AUDIO_API_KEY` (optional `FISH_AUDIO_MODEL`, `FISH_AUDIO_VOICES`)
 
 Restart the server after changing credentials, then open Settings to confirm a provider shows `credentials set · test`. The app never invents or retrieves third-party keys, and cloud providers remain optional.
 

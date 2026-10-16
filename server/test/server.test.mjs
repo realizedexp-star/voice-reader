@@ -143,6 +143,24 @@ test('voices endpoint lists mock + cloud + browser-speech', async () => {
   assert.match(cloud.credentialHint, /AZURE_SPEECH_KEY/);
 });
 
+test('voices endpoint exposes Fish Audio with its credential hint and voices', async () => {
+  const { status, data } = await call('/api/voices');
+  assert.equal(status, 200);
+  const fish = data.providers.find((p) => p.id === 'fish');
+  assert.ok(fish, 'fish provider is exposed to the player');
+  assert.equal(fish.name, 'Fish Audio');
+  assert.equal(fish.needsCredentials, true);
+  assert.match(fish.credentialHint, /FISH_AUDIO_API_KEY/);
+  // Availability depends on whether FISH_AUDIO_API_KEY is set in this
+  // environment, so assert the contract rather than a local key state.
+  assert.ok(['configured', 'needs_credentials'].includes(fish.status));
+  assert.ok(fish.voices.length >= 1, 'built-in narration voices are listed');
+  assert.ok(
+    fish.voices.every((v) => /^en/i.test(v.languageCode)),
+    'voice menus stay English-only'
+  );
+});
+
 test('provider verification endpoint exercises the offline mock voice', async () => {
   const res = await call('/api/voices/verify', {
     method: 'POST',

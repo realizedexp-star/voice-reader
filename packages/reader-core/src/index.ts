@@ -81,9 +81,17 @@ export { AzureTTSProvider } from './tts/azure.js';
 export { GoogleTTSProvider } from './tts/google.js';
 export { ElevenLabsProvider } from './tts/elevenlabs.js';
 export { PlayHTProvider } from './tts/playht.js';
+export { FishAudioProvider, parseVoiceList } from './tts/fish.js';
 export { MockTTSProvider, synthesizeMockWav } from './tts/mock.js';
 export type { MockSentenceParams } from './tts/mock.js';
-export { COST_PER_1M_CHARS, costFor, estimateCostUsd } from './tts/cost.js';
+export {
+  COST_PER_1M_CHARS,
+  COST_PER_1M_BYTES,
+  costFor,
+  estimateCostUsd,
+  estimateCostUsdForBytes,
+  utf8ByteLength,
+} from './tts/cost.js';
 
 // Tone analysis
 export { LLMToneAnalyzer } from './tone.js';

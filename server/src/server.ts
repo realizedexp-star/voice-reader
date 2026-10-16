@@ -388,6 +388,7 @@ export class VoiceReaderServer {
         google: 'GOOGLE_TTS_KEY',
         elevenlabs: 'ELEVENLABS_API_KEY',
         playht: 'PLAYHT_API_KEY + PLAYHT_USER_ID',
+        fish: 'FISH_AUDIO_API_KEY',
       };
       const providers: ProviderInfo[] = this.tts.all().map((p) => ({
         id: p.id,

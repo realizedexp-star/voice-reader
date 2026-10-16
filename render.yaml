@@ -29,3 +29,5 @@ services:
         sync: false
       - key: PLAYHT_VOICE_ENGINE
         value: Play3.0
+      - key: FISH_AUDIO_API_KEY
+        sync: false

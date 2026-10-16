@@ -131,7 +131,7 @@ export interface VoiceSpec {
   id: string;
   name: string;
   languageCode: string;
-  /** Provider the voice belongs to (azure | google | elevenlabs | playht | mock). */
+  /** Provider the voice belongs to (azure | google | elevenlabs | playht | fish | mock). */
   providerId?: string;
 }
 

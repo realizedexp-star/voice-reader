@@ -2,6 +2,7 @@ import type { TTSProvider, VoiceSpec } from '../types.js';
 import { env } from '../env.js';
 import { AzureTTSProvider } from './azure.js';
 import { ElevenLabsProvider } from './elevenlabs.js';
+import { FishAudioProvider } from './fish.js';
 import { GoogleTTSProvider } from './google.js';
 import { MockTTSProvider } from './mock.js';
 import { PlayHTProvider } from './playht.js';
@@ -59,6 +60,7 @@ export function createDefaultRegistry(): TTSRegistry {
   registry.register(new GoogleTTSProvider());
   registry.register(new ElevenLabsProvider());
   registry.register(new PlayHTProvider());
+  registry.register(new FishAudioProvider());
   return registry;
 }
 
@@ -68,6 +70,7 @@ export function hasCloudCredentials(): boolean {
     env('AZURE_SPEECH_KEY') ||
       env('GOOGLE_TTS_KEY') ||
       env('ELEVENLABS_API_KEY') ||
-      env('PLAYHT_API_KEY')
+      env('PLAYHT_API_KEY') ||
+      env('FISH_AUDIO_API_KEY')
   );
 }

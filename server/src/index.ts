@@ -50,5 +50,6 @@ if (isMain) {
   console.log(`  data dir:  ${DATA_DIR}`);
   console.log('  accounts:  local (register via the web player)');
   console.log('  TTS:       browser voices work in the player; cloud providers activate with');
-  console.log('             AZURE_SPEECH_KEY/REGION, GOOGLE_TTS_KEY, ELEVENLABS_API_KEY, PLAYHT_API_KEY');
+  console.log('             AZURE_SPEECH_KEY/REGION, GOOGLE_TTS_KEY, ELEVENLABS_API_KEY,');
+  console.log('             PLAYHT_API_KEY, FISH_AUDIO_API_KEY');
 }
