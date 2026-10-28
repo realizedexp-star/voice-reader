@@ -146,6 +146,13 @@ function chapterMarkers(pages: PageText[]): ChapterMarker[] {
         const hasSubstantialBody = nextLine.length >= 40 && !isChapterHeading(nextLine);
         if (looksLikeIndexEntry || !hasSubstantialBody) continue;
       }
+      // A chapter's title often sits directly under its heading, and some
+      // titles are themselves heading-shaped ("Chapter Thirteen" followed by
+      // "Introduction"). Two heading lines with no body between them are one
+      // heading plus its title, so the second must not open a chapter of its
+      // own — doing so discarded the real chapter and promoted its title.
+      const previous = markers[markers.length - 1];
+      if (previous && previous.pageIndex === pageIndex && previous.lineIndex === lineIndex - 1) continue;
       markers.push({ pageIndex, lineIndex, title });
     }
   }

@@ -42,6 +42,17 @@ test('PDF import recognizes long written chapter numbers used by the sample book
   assert.match(result.chapter.sentences[0].text, /^This chapter has enough readable prose/);
 });
 
+test('PDF import keeps a chapter whose title line is itself heading-shaped', async () => {
+  // Regression: this book titles a chapter "Introduction". The title sits on
+  // the line under "Chapter Thirteen" and used to be taken as a heading, which
+  // discarded the real chapter and promoted its title to a chapter of its own.
+  const body = 'They called Summerholm the Gate of the East, and for centuries the great city-fortress had served as a lock on the heartlands of the Old Kingdom.';
+  const bytes = onePagePdf(['Chapter Thirteen', 'Introduction', body]);
+  const result = await extractPdfChapter(bytes, 'titled.pdf', defaultSettings);
+  assert.deepEqual(result.chapters.map((chapter) => chapter.title), ['Chapter Thirteen']);
+  assert.match(result.chapter.sentences[0].text, /^Introduction They called Summerholm/);
+});
+
 test('PDF import keeps a chapter on a page whose prose mentions "contents" and numbered stat lines', async () => {
   // Regression: the word "contents" appears in ordinary prose ("...its
   // contents ruined") and stat lines end in numbers ("Log Entry 476"). Both
