@@ -42,6 +42,23 @@ test('PDF import recognizes long written chapter numbers used by the sample book
   assert.match(result.chapter.sentences[0].text, /^This chapter has enough readable prose/);
 });
 
+test('PDF import keeps a chapter on a page whose prose mentions "contents" and numbered stat lines', async () => {
+  // Regression: the word "contents" appears in ordinary prose ("...its
+  // contents ruined") and stat lines end in numbers ("Log Entry 476"). Both
+  // used to mark the page as a table of contents, which discarded the chapter
+  // heading on it and merged that chapter into the previous one.
+  const first = 'Most of the bags within the tent had seen their contents ruined by the feral pig, and everything left behind had mildewed in the damp.';
+  const second = 'Dragging her legs to the nearest wall, Claire placed a hand over her chest and slowly took a breath before scanning the camp again.';
+  const bytes = onePagePdf([
+    'Chapter One', 'The Opening Salvo', first,
+    'Log Entry 476', 'Log Entry 477', 'Log Entry 478',
+    'Chapter Two', 'The Debauched Immortal', second,
+  ]);
+  const result = await extractPdfChapter(bytes, 'prose-contents.pdf', defaultSettings);
+  assert.deepEqual(result.chapters.map((chapter) => chapter.title), ['Chapter One', 'Chapter Two']);
+  assert.match(result.chapters[1].sentences[0].text, /^The Debauched Immortal Dragging her legs/);
+});
+
 test('PDF import returns every substantial chapter and links them for Next chapter', async () => {
   const first = 'The first chapter has enough readable prose to pass the importer and should remain available from the first word onward.';
   const second = 'The second chapter also has enough readable prose to become a separate chapter in the imported book and continue playback.';

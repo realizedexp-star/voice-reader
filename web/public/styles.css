@@ -472,6 +472,7 @@ a { color: var(--blue-600); }
 
 .reader-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
 .reader-top .story-name { font-size: 14px; color: var(--muted); font-weight: 600; }
+.reader-top .chapter-position { font-size: 13px; color: var(--muted); font-weight: 600; white-space: nowrap; }
 .reader-chapter-title { font-size: clamp(20px, 3vw, 27px); letter-spacing: -0.02em; margin: 4px 0 2px; }
 
 .reader-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 12px 16px; margin: 14px 0 18px; border-radius: var(--radius-md); }
@@ -642,9 +643,14 @@ a { color: var(--blue-600); }
 .next-chapter-bottom {
   display: flex;
   justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
   margin: 28px 0 34px;
   padding: 18px 0;
   border-top: 1px solid var(--line);
+}
+.next-chapter-bottom .btn-ghost {
+  box-shadow: none;
 }
 .next-chapter-bottom .btn {
   min-width: min(100%, 260px);

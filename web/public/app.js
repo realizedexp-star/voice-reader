@@ -1137,6 +1137,16 @@ function renderReader() {
   const pos = state.positions[key];
   const speakers = [...new Set(sentences.map((s) => s.speakerId).filter(Boolean))];
 
+  // Chapter navigation is derived from the story's own chapter list, so an
+  // imported PDF (whose links are pdf:// URLs) navigates exactly like a web
+  // story — a stored "previous" link would have to exist per site.
+  const storyChapters = state.story?.chapters ?? [];
+  const chapterIndex = storyChapters.findIndex((c) => c.url === ch.url);
+  const prevChapterUrl = chapterIndex > 0 ? storyChapters[chapterIndex - 1].url : null;
+  // A web story's list can be a single page of a much longer book, so only
+  // claim a position when the list is the whole story.
+  const showPosition = chapterIndex >= 0 && storyChapters.length > 0 && !state.story?.hasMore;
+
   // group sentences by block
   const blocksByIndex = new Map();
   ch.blocks.forEach((b, i) => blocksByIndex.set(i, b));
@@ -1166,7 +1176,9 @@ function renderReader() {
     <div class="reader-top">
       <button class="btn btn-ghost btn-sm" id="btn-back">← Chapters</button>
       <span class="story-name">${esc(ch.storyTitle || '')}</span>
+      ${showPosition ? `<span class="chapter-position">Chapter ${chapterIndex + 1} of ${storyChapters.length}</span>` : ''}
       <span class="flex-1"></span>
+      ${prevChapterUrl ? `<button class="tool-btn" id="btn-prev-ch">← Previous chapter</button>` : ''}
       ${ch.nextChapterUrl ? `<button class="tool-btn" id="btn-next-ch">Next chapter →</button>` : ''}
     </div>
     <h1 class="reader-chapter-title">${esc(ch.title || 'Untitled chapter')}</h1>
@@ -1196,7 +1208,10 @@ function renderReader() {
       <span class="seek-time" id="seek-duration">--:--</span>
     </div>
     <div class="sentence-block">${body.join('\n')}</div>
-    ${ch.nextChapterUrl ? `<div class="next-chapter-bottom"><button class="btn btn-green" id="btn-next-bottom">Next chapter <span aria-hidden="true">→</span></button></div>` : ''}
+    ${prevChapterUrl || ch.nextChapterUrl ? `<div class="next-chapter-bottom">
+      ${prevChapterUrl ? `<button class="btn btn-ghost" id="btn-prev-bottom">← Previous chapter</button>` : ''}
+      ${ch.nextChapterUrl ? `<button class="btn btn-green" id="btn-next-bottom">Next chapter <span aria-hidden="true">→</span></button>` : ''}
+    </div>` : ''}
     ${speakers.length ? `<section class="character-voices card" aria-label="Character voice assignments">
       <div class="character-voices-head"><strong>Character voices</strong><span>Assignments stay fixed for this story.</span></div>
       <div class="character-voice-list">${speakers.map((id) => characterVoiceRow(id)).join('')}</div>
@@ -1209,6 +1224,11 @@ function renderReader() {
   if (bNext) bNext.addEventListener('click', () => openChapter(ch.nextChapterUrl, {}));
   const bNextBottom = $('#btn-next-bottom', holder);
   if (bNextBottom) bNextBottom.addEventListener('click', () => openChapter(ch.nextChapterUrl, {}));
+  const bPrev = $('#btn-prev-ch', holder);
+  const bPrevBottom = $('#btn-prev-bottom', holder);
+  const goPrevious = () => openChapter(prevChapterUrl, {});
+  if (bPrev) bPrev.addEventListener('click', goPrevious);
+  if (bPrevBottom) bPrevBottom.addEventListener('click', goPrevious);
   $('#btn-play', holder).addEventListener('click', togglePlay);
   $$('.character-voice-select', holder).forEach((sel) => sel.addEventListener('change', () => {
     assignCharacterVoice(sel.dataset.speaker, sel.value);

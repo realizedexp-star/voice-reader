@@ -15,7 +15,7 @@ const MAX_EXTRACTED_TEXT = 8 * 1024 * 1024;
 const CHAPTER_NUMBER = '(?:[0-9]+|[ivxlcdm]+|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?)';
 const CHAPTER_PREFIX = `(?:chapter|ch\\.)\\s+${CHAPTER_NUMBER}`;
 const CHAPTER_HEADING = new RegExp(`^(?:(?:${CHAPTER_PREFIX})(?:(?:\\s*[-:.–—]\\s*.*)|(?:\\s+.+))?|(?:prologue|epilogue|interlude|foreword|preface|introduction)\\b.*|part\\s+${CHAPTER_NUMBER}\\b.*)$`, 'i');
-const TOC_MARKER = /\b(?:table\s+of\s+contents|contents|index)\b/i;
+const TOC_HEADING_START = /^(?:table\s+of\s+contents|contents|index)\b/i;
 const FRONT_MATTER = /^(?:copyright|published|all rights reserved|dedication|acknowledg(?:e)?ments|also by|about the author|title page|isbn)\b/i;
 
 interface PageText {
@@ -82,12 +82,22 @@ function linesOf(text: string): string[] {
 }
 
 function looksLikeTocPage(text: string): boolean {
-  if (TOC_MARKER.test(text.slice(0, 800))) return true;
+  // "Contents" is an ordinary English word ("...its contents ruined by the
+  // feral pig"), so a page only counts as contents when it *opens* with the
+  // heading. Searching the whole page for the word made prose pages look like
+  // contents pages, and chapterMarkers then discarded any chapter heading
+  // that happened to share the page — silently merging that chapter into the
+  // one before it.
+  if (TOC_HEADING_START.test(text.trim())) return true;
   const lines = linesOf(text);
   if (lines.length < 4) return false;
   const headingLines = lines.filter((line) => CHAPTER_HEADING.test(line));
-  const numberedEntries = lines.filter((line) => /^\d{1,3}\.\s+\S/.test(line));
-  const leaderLines = lines.filter((line) => /\.{3,}\s*\d+\s*$/.test(line) || /\s\d{1,4}$/.test(line));
+  const numberedEntries = lines.filter((line) => /^\d{1,3}[.)]\s+\S/.test(line));
+  // Only a dot leader ending in a page number marks a contents entry. Matching
+  // any line that merely ends in a number also caught ordinary prose and stat
+  // lines ("Log Entry 476"), which is what a chapter page full of them needs
+  // to not look like a contents page.
+  const leaderLines = lines.filter((line) => /\.{3,}\s*\d+\s*$/.test(line));
   // Some generated books put the contents heading on the previous page. A
   // dense run of `1. Title`, `2. Title`, ... entries is still recognizable as
   // contents even without the word "Contents" on the current page.
