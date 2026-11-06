@@ -47,6 +47,31 @@ const NON_SPEAKER_NAMES = new Set([
 ]);
 
 /**
+ * Words that open sentences far more often than they name a character. Without
+ * this list, "The system said…" or "Winter said…" were read as a character
+ * called "The system", and that invented speaker took over the voice of the
+ * next paragraph's dialogue.
+ */
+const NON_NAME_STARTERS = new Set([
+  'the', 'a', 'an', 'this', 'that', 'these', 'those', 'there', 'here', 'it',
+  'he', 'she', 'they', 'we', 'you', 'i', 'but', 'and', 'so', 'then', 'now',
+  'when', 'where', 'why', 'how', 'what', 'who', 'if', 'as', 'at', 'in', 'on',
+  'for', 'with', 'not', 'no', 'yes', 'all', 'one', 'some', 'any', 'every',
+  'just', 'even', 'still', 'only', 'maybe', 'perhaps', 'please', 'okay', 'oh',
+  'well', 'hey', 'wait', 'look', 'come', 'let', 'do', 'did', 'was', 'were',
+  'is', 'are', 'his', 'her', 'their', 'my', 'your', 'our', 'after', 'before',
+  'once', 'again', 'soon', 'later', 'suddenly', 'finally', 'instead', 'outside',
+  'like', 'remember', 'looked', 'turned', 'walked', 'ran', 'stood', 'sat', 'nodded',
+]);
+
+/** Contractions a speech-verb pattern can mistake for a name ("I'd said"). */
+const CONTRACTIONS = new Set([
+  "i'm", "i'd", "i've", "i'll", "we're", "we've", "we'd", "they're", "they've",
+  "he's", "he'd", "she's", "she'd", "it's", "that's", "there's", "what's", "who's",
+  "let's", "you're", "you've", "isn't", "wasn't", "don't", "can't",
+]);
+
+/**
  * Best-effort local attribution. It deliberately only accepts capitalized
  * names next to a dialogue verb; uncertain text gets a deterministic paragraph
  * stable attribution instead of changing voices between sentences.
@@ -65,7 +90,14 @@ function explicitSpeakerMention(text: string): string | null | undefined {
     // undefined means no attribution was found; null means an attribution
     // was found but it was a pronoun (“I said”, “me”, etc.). That distinction
     // prevents a first-person line from inheriting the previous character.
-    return candidate && !NON_SPEAKER_NAMES.has(candidate) ? candidate : null;
+    if (!candidate) return null;
+    if (NON_SPEAKER_NAMES.has(candidate)) return null;
+    if (CONTRACTIONS.has(candidate)) return undefined;
+    const [firstWord = ''] = candidate.split('-');
+    // A single letter is never a name ("S said" came from a sentence break).
+    if (firstWord.length < 2) return undefined;
+    if (NON_NAME_STARTERS.has(firstWord)) return undefined;
+    return candidate;
   }
   return undefined;
 }
@@ -89,36 +121,86 @@ export function normalizeSpeakerId(value: string): string {
     .toLocaleLowerCase();
 }
 
+/**
+ * Attribute dialogue to speakers, scoped to the paragraph it is printed in.
+ *
+ * A speaker never survives into another paragraph: carrying one across the
+ * whole chapter (or, for an imported PDF, across the whole book) is what gave
+ * one character's voice to somebody else's line. Inside a paragraph an
+ * unattributed line continues the speaker already established there, and a
+ * narration paragraph that names somebody can hand that name to the dialogue
+ * of the paragraph directly after it, which is how printed fiction tags a
+ * speaker ("Ari looked at her." / "Fine," she said.).
+ */
 function assignSpeakerIds(sentences: Sentence[]): Sentence[] {
-  let activeSpeaker: string | null = null;
-  return sentences.map((sentence) => {
-    // Keep the last explicitly recognized speaker across paragraph boundaries.
-    // This is intentionally conservative about changing identity: a speaker
-    // stays assigned until another explicit dialogue tag names someone else.
-    if (!sentence.dialogue) return { ...sentence, speakerId: null };
-    const mentioned = explicitSpeakerMention(sentence.text);
-    if (mentioned !== undefined) activeSpeaker = mentioned;
-    return {
-      ...sentence,
-      // Once a speaker is recognized, subsequent unattributed dialogue keeps
-      // that identity until another explicit speaker tag is found. Pronoun
-      // attributions intentionally clear it instead of inheriting a prior
-      // character's voice.
-      speakerId: mentioned !== undefined ? mentioned : activeSpeaker,
+  const result: Sentence[] = sentences.map((sentence) => ({ ...sentence, speakerId: null }));
+  let pending: { id: string; blockIndex: number } | null = null;
+  let previousBlockIndex: number | null = null;
+  let start = 0;
+  while (start < sentences.length) {
+    const blockIndex = sentences[start]!.blockIndex;
+    let end = start;
+    while (end < sentences.length && sentences[end]!.blockIndex === blockIndex) end++;
+    const run = sentences.slice(start, end);
+    // undefined = nobody named this line, null = tagged with a pronoun.
+    const resolved = run.map((sentence) => explicitSpeakerMention(sentence.text));
+
+    // A quote can be tagged by the narration that follows it ("No," Bram said.).
+    // The splitter keeps that narration as its own line, so look one line ahead.
+    run.forEach((sentence, index) => {
+      if (!sentence.dialogue || resolved[index] !== undefined) return;
+      const next = run[index + 1];
+      if (!next || next.dialogue) return;
+      const mentioned = explicitSpeakerMention(next.text);
+      if (mentioned) resolved[index] = mentioned;
+    });
+
+    const nearbySpeaker = (from: number, step: 1 | -1): string | null => {
+      for (let index = from; index >= 0 && index < run.length; index += step) {
+        if (!run[index]!.dialogue) continue;
+        const value = resolved[index];
+        if (value !== undefined) return value;
+      }
+      return null;
     };
-  });
+
+    // Untagged dialogue continues the speaker of this paragraph only.
+    run.forEach((sentence, index) => {
+      if (!sentence.dialogue || resolved[index] !== undefined) return;
+      resolved[index] = nearbySpeaker(index - 1, -1) ?? nearbySpeaker(index + 1, 1);
+    });
+    run.forEach((sentence, index) => {
+      if (!sentence.dialogue || resolved[index]) return;
+      resolved[index] = pending && pending.blockIndex === previousBlockIndex ? pending.id : null;
+    });
+
+    run.forEach((sentence, index) => {
+      result[start + index] = { ...sentence, speakerId: sentence.dialogue ? resolved[index] ?? null : null };
+    });
+
+    // A narration paragraph naming somebody introduces the speaker of the very
+    // next paragraph ("Ari said nothing." / "Are you coming?"). A paragraph
+    // that also contains dialogue tags only speaks for itself.
+    const hasDialogue = run.some((sentence) => sentence.dialogue);
+    const narratorMention = hasDialogue
+      ? undefined
+      : [...run]
+        .reverse()
+        .map((sentence) => explicitSpeakerMention(sentence.text))
+        .find((value) => value !== undefined);
+    pending = narratorMention ? { id: narratorMention, blockIndex } : null;
+
+    previousBlockIndex = blockIndex;
+    start = end;
+  }
+  return result;
 }
 
-function assignBlockSpeakerHints(sentences: Sentence[], blocks: ContentBlock[]): Sentence[] {
+/** Give blocks printed as a separate voice (a PDF's system font) that voice. */
+function applyBlockVoiceHints(sentences: Sentence[], blocks: ContentBlock[]): Sentence[] {
   return sentences.map((sentence) => {
-    if (!sentence.dialogue || sentence.speakerId) return sentence;
-    // Do not let a different sentence's attribution override an explicit
-    // pronoun attribution in this sentence (`I said...`, `me`, etc.). A block
-    // can contain several exchanges, so its hint is only a fallback.
-    if (explicitSpeakerMention(sentence.text) !== undefined) return sentence;
-    const blockText = blocks[sentence.blockIndex]?.text ?? '';
-    const attributed = inferSpeakerId(blockText, true);
-    return attributed ? { ...sentence, speakerId: attributed } : sentence;
+    const hint = blocks[sentence.blockIndex]?.voiceHint;
+    return hint ? { ...sentence, speakerId: hint } : sentence;
   });
 }
 
@@ -168,7 +250,7 @@ export async function processChapter(
     }
   }
 
-  const attributed = assignBlockSpeakerHints(assignSpeakerIds(sentences), blocks);
+  const attributed = applyBlockVoiceHints(assignSpeakerIds(sentences), blocks);
   const annotated: AnnotatedSentence[] = annotateSentences(attributed, settings, emotions);
   return { ...chapter, blocks, sentences: annotated };
 }

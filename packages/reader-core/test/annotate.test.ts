@@ -119,6 +119,57 @@ test('sad emotion slows and lowers prosody', () => {
   assert.ok(sad.pitch < plain.pitch);
 });
 
+function paragraphChapter(blocks: { text: string; voiceHint?: string }[]) {
+  return {
+    url: 'pdf://book/book.pdf#chapter-1',
+    site: 'pdf',
+    title: 'Chapter One',
+    storyTitle: 'Book',
+    author: null,
+    nextChapterUrl: null,
+    fetchedAt: new Date().toISOString(),
+    rawHtmlHash: 'hash',
+    blocks: blocks.map((block) => ({
+      kind: 'paragraph' as const,
+      text: block.text,
+      emphasis: false,
+      ...(block.voiceHint ? { voiceHint: block.voiceHint } : {}),
+    })),
+  } as unknown as Parameters<typeof processChapter>[0];
+}
+
+test('dialogue attribution never leaks out of its paragraph', async () => {
+  // Regression: the speaker used to survive to the end of the chapter, so a
+  // later character's line was read in the previous character's voice.
+  const processed = await processChapter(paragraphChapter([
+    { text: '"Get down!" Ari shouted. "No," Bram said. "Then stay."' },
+    { text: '"Where are we?"' },
+  ]), { settings: defaultSettings });
+  const speakerOf = (fragment: string) =>
+    processed.sentences.find((sentence) => sentence.text.includes(fragment))?.speakerId;
+  assert.equal(speakerOf('Get down'), 'ari');
+  assert.equal(speakerOf('Then stay'), 'bram');
+  assert.equal(speakerOf('Where are we'), null);
+});
+
+test('a narration paragraph can name the speaker of the next dialogue line', async () => {
+  const processed = await processChapter(paragraphChapter([
+    { text: 'Ari said nothing for a moment.' },
+    { text: '"Are you coming?"' },
+  ]), { settings: defaultSettings });
+  const dialogue = processed.sentences.find((sentence) => sentence.dialogue);
+  assert.equal(dialogue?.speakerId, 'ari');
+});
+
+test('a block in the book’s system font is voiced as the system', async () => {
+  const processed = await processChapter(paragraphChapter([
+    { text: 'Jason stepped into the hedge maze and looked back once.' },
+    { text: 'New Quest: Stranger in a Strange Land. Objective: explore the hedge maze.', voiceHint: 'system' },
+  ]), { settings: defaultSettings });
+  assert.equal(processed.sentences[0]!.speakerId, null);
+  assert.equal(processed.sentences[1]!.speakerId, 'system');
+});
+
 test('emphasis boosts volume', () => {
   const settings = defaultSettings;
   const em = computeProsody(sent('Very dangerous.', { emphasis: true }), settings, state());

@@ -5,6 +5,12 @@
  * ignores front matter/table-of-contents material, finds every substantial
  * chapter heading, and returns a linked chapter list so the normal player can
  * move through the whole book.
+ *
+ * Text is kept as styled line records rather than one paragraph per chapter:
+ * the typeface of a line tells us which narration voice it belongs to (LitRPG
+ * books print quest logs and stat screens in a different font), and the line
+ * geometry gives us paragraph breaks so dialogue in one paragraph can never
+ * borrow the voice of a character named in another.
  */
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { Chapter, ContentBlock, ReaderSettings } from '@voice-reader/core';
@@ -17,10 +23,24 @@ const CHAPTER_PREFIX = `(?:chapter|ch\\.)\\s+${CHAPTER_NUMBER}`;
 const CHAPTER_HEADING = new RegExp(`^(?:(?:${CHAPTER_PREFIX})(?:(?:\\s*[-:.–—]\\s*.*)|(?:\\s+.+))?|(?:prologue|epilogue|interlude|foreword|preface|introduction)\\b.*|part\\s+${CHAPTER_NUMBER}\\b.*)$`, 'i');
 const TOC_HEADING_START = /^(?:table\s+of\s+contents|contents|index)\b/i;
 const FRONT_MATTER = /^(?:copyright|published|all rights reserved|dedication|acknowledg(?:e)?ments|also by|about the author|title page|isbn)\b/i;
+/** Voice key used for lines printed in a different typeface than the prose. */
+export const SYSTEM_VOICE_KEY = 'system';
+
+interface LineRecord {
+  pageNumber: number;
+  text: string;
+  /** Font identity + size, e.g. `g_d0_f1|15`. */
+  style: string;
+  size: number;
+  x: number;
+  y: number;
+  h: number;
+}
 
 interface PageText {
   pageNumber: number;
   text: string;
+  records: LineRecord[];
 }
 
 interface ChapterMarker {
@@ -35,7 +55,36 @@ function itemString(item: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
-function pageTextFromItems(items: unknown[]): string {
+function itemFont(item: unknown): { style: string; size: number } {
+  const raw = item && typeof item === 'object' ? (item as { fontName?: unknown; height?: unknown }) : {};
+  const fontName = typeof raw.fontName === 'string' ? raw.fontName : '';
+  const height = typeof raw.height === 'number' && raw.height > 0 ? raw.height : 0;
+  return { style: `${fontName}|${Math.round(height * 10) / 10}`, size: height };
+}
+
+/** Split a line wherever the book starts a new chapter heading inside it. */
+function headingSplitParts(text: string): string[] {
+  const breakRegex = new RegExp(`\\s+(?=(?:${CHAPTER_PREFIX})\\b)`, 'gi');
+  const bodyRegex = new RegExp(`^(\\s*(?:${CHAPTER_PREFIX}))(\\s+[A-Z][a-z])`, 'i');
+  const parts: string[] = [];
+  for (const chunk of text.split(breakRegex)) {
+    const trimmed = cleanLine(chunk);
+    if (!trimmed) continue;
+    const match = bodyRegex.exec(trimmed);
+    if (match) {
+      parts.push(cleanLine(match[1]!));
+      const rest = cleanLine(trimmed.slice(match[1]!.length));
+      // Text-only PDFs often omit line endings after a heading. Preserve the
+      // first body word instead of swallowing it into the heading title.
+      if (rest) parts.push(rest);
+    } else {
+      parts.push(trimmed);
+    }
+  }
+  return parts;
+}
+
+function pageFromItems(items: unknown[], pageNumber: number): PageText {
   const positioned = items.map((item, index) => {
     const raw = itemString(item);
     const transform = item && typeof item === 'object' ? (item as { transform?: unknown }).transform : null;
@@ -47,11 +96,24 @@ function pageTextFromItems(items: unknown[]): string {
       ? measured
       : (typeof values[3] === 'number' ? Math.abs(values[3]) : 0);
     const hasEol = Boolean(item && typeof item === 'object' && (item as { hasEOL?: unknown }).hasEOL);
-    return { raw, x, y, h, index, hasEol, dropCap: false };
+    const font = itemFont(item);
+    return { raw, x, y, h, index, hasEol, dropCap: false, style: font.style, size: font.size || h };
   }).filter((item) => item.raw.trim());
-  if (!positioned.length) return '';
+  if (!positioned.length) return { pageNumber, text: '', records: [] };
   if (new Set(positioned.map((item) => item.y)).size < 2) {
-    return positioned.map((item) => item.raw.trim() + (item.hasEol ? '\n' : ' ')).join('').trim();
+    // A page whose items share one baseline has no usable line geometry. Keep
+    // one record per printed line anyway: chapter markers and chapter bodies
+    // are sliced by line, so a single record per page would hide every heading.
+    const style = dominantStyle(positioned);
+    const first = positioned[0]!;
+    const text = positioned.map((item) => item.raw.trim() + (item.hasEol ? '\n' : ' ')).join('').trim();
+    const records: LineRecord[] = [];
+    for (const line of text.split(/\r?\n/)) {
+      for (const part of headingSplitParts(cleanLine(line))) {
+        records.push({ pageNumber, text: part, style, size: first.size || first.h, x: first.x, y: 0, h: first.h });
+      }
+    }
+    return { pageNumber, text: records.map((record) => record.text).join('\n'), records };
   }
   // Drop caps are set several times larger than body text, so their baseline
   // sits between two body lines. Left alone they became a row of their own in
@@ -93,20 +155,35 @@ function pageTextFromItems(items: unknown[]): string {
       rows.set(key, row);
     }
   }
-  return [...rows.entries()]
-    .sort(([a], [b]) => b - a)
-    .map(([, row]) => {
-      const sorted = row.sort((a, b) => a.x - b.x || a.index - b.index);
-      let line = '';
-      sorted.forEach((item, index) => {
-        const text = item.raw.trim();
-        // A drop cap runs straight into the rest of its word: "T" + "he" = "The".
-        line += index > 0 && !sorted[index - 1]!.dropCap ? ` ${text}` : text;
-      });
-      return line;
-    })
-    .join('\n')
-    .replace(/\s+(?=(?:Chapter|Ch\.)\s+(?:[0-9ivxlcdm]+|[a-z]+(?:[- ]+[a-z]+)?)\b)/gi, '\n');
+  const records: LineRecord[] = [];
+  for (const [, row] of [...rows.entries()].sort(([a], [b]) => b - a)) {
+    const sorted = row.sort((a, b) => a.x - b.x || a.index - b.index);
+    let line = '';
+    sorted.forEach((item, index) => {
+      const text = item.raw.trim();
+      // A drop cap runs straight into the rest of its word: "T" + "he" = "The".
+      line += index > 0 && !sorted[index - 1]!.dropCap ? ` ${text}` : text;
+    });
+    const style = dominantStyle(sorted);
+    const first = sorted[0]!;
+    const height = Math.max(...sorted.map((item) => item.h), first.h);
+    const size = sorted.find((item) => item.style === style)?.size || height;
+    for (const part of headingSplitParts(line)) {
+      records.push({ pageNumber, text: part, style, size, x: first.x, y: first.y, h: height });
+    }
+  }
+  return { pageNumber, text: records.map((record) => record.text).join('\n'), records };
+}
+
+/** The font that most of a line's characters are printed in. */
+function dominantStyle(items: { style: string; raw: string; dropCap?: boolean }[]): string {
+  const weights = new Map<string, number>();
+  for (const item of items) {
+    // A single drop-cap letter must not outvote the body text it sits in.
+    const weight = item.dropCap ? 0 : item.raw.trim().length + 1;
+    weights.set(item.style, (weights.get(item.style) ?? 0) + weight);
+  }
+  return [...weights.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? items[0]?.style ?? '';
 }
 
 function cleanLine(line: string): string {
@@ -114,17 +191,7 @@ function cleanLine(line: string): string {
 }
 
 function linesOf(text: string): string[] {
-  // PDF text items are sometimes returned as one long line even when the
-  // source visibly has separate headings. Split before chapter headings so a
-  // contents entry and the real heading can be evaluated independently.
-  const headingBreak = new RegExp(`\\s+(?=(?:${CHAPTER_PREFIX})\\b)`, 'gi');
-  const headingAndBodyBreak = new RegExp(`^(\\s*(?:${CHAPTER_PREFIX}))(\\s+[A-Z][a-z])`, 'gim');
-  const withHeadingBreaks = text
-    .replace(headingBreak, '\n')
-    // Text-only PDFs often omit line endings after a heading. Preserve the
-    // first body word instead of swallowing it into the heading title.
-    .replace(headingAndBodyBreak, '$1\n$2');
-  return withHeadingBreaks.split(/\r?\n/).map(cleanLine).filter(Boolean);
+  return text.split(/\r?\n/).map(cleanLine).filter(Boolean);
 }
 
 function looksLikeTocPage(text: string): boolean {
@@ -163,10 +230,10 @@ function removeLikelyHeadersAndFooters(pages: PageText[]): PageText[] {
     }
   }
   const boilerplate = new Set([...repeated.entries()].filter(([, count]) => count >= 3).map(([line]) => line));
-  return pages.map((page) => ({
-    ...page,
-    text: page.text.split(/\r?\n/).map(cleanLine).filter((line) => line && !boilerplate.has(line)).join('\n'),
-  }));
+  return pages.map((page) => {
+    const records = page.records.filter((record) => record.text && !boilerplate.has(cleanLine(record.text)));
+    return { ...page, records, text: records.map((record) => record.text).join('\n') };
+  });
 }
 
 function stablePdfId(bytes: Uint8Array): string {
@@ -311,16 +378,20 @@ function headingMarkers(pages: PageText[]): ChapterMarker[] {
   return markers;
 }
 
-function sliceMarkerLines(pages: PageText[], marker: ChapterMarker, next: ChapterMarker | undefined): string[] {
-  const lines: string[] = [];
+function sliceMarkerRecords(pages: PageText[], marker: ChapterMarker, next: ChapterMarker | undefined): LineRecord[] {
+  const records: LineRecord[] = [];
   for (let pageIndex = marker.pageIndex; pageIndex < pages.length; pageIndex++) {
     if (next && pageIndex > next.pageIndex) break;
-    const pageLines = linesOf(pages[pageIndex]!.text);
+    const pageRecords = pages[pageIndex]!.records;
     const start = pageIndex === marker.pageIndex ? marker.lineIndex + 1 : 0;
-    const end = next && pageIndex === next.pageIndex ? next.lineIndex : pageLines.length;
-    lines.push(...pageLines.slice(start, end));
+    const end = next && pageIndex === next.pageIndex ? next.lineIndex : pageRecords.length;
+    records.push(...pageRecords.slice(start, end));
   }
-  return lines;
+  return records;
+}
+
+function sliceMarkerLines(pages: PageText[], marker: ChapterMarker, next: ChapterMarker | undefined): string[] {
+  return sliceMarkerRecords(pages, marker, next).map((record) => record.text);
 }
 
 function substantialMarkers(pages: PageText[], candidates: ChapterMarker[]): ChapterMarker[] {
@@ -328,6 +399,83 @@ function substantialMarkers(pages: PageText[], candidates: ChapterMarker[]): Cha
     const body = sliceMarkerLines(pages, marker, candidates[index + 1]).join(' ');
     return body.replace(/\s+/g, ' ').trim().length >= 80;
   });
+}
+
+/** Font + size that carries most of the book's words (the body prose). */
+function bodyStyleOf(pages: PageText[]): { style: string; size: number } {
+  const weights = new Map<string, number>();
+  const sizes = new Map<string, number>();
+  for (const page of pages) {
+    for (const record of page.records) {
+      if (record.text.length < 12) continue;
+      weights.set(record.style, (weights.get(record.style) ?? 0) + record.text.length);
+      sizes.set(record.style, record.size);
+    }
+  }
+  const winner = [...weights.entries()].sort((a, b) => b[1] - a[1])[0];
+  if (!winner) return { style: '', size: 0 };
+  return { style: winner[0], size: sizes.get(winner[0]) ?? 0 };
+}
+
+/**
+ * Books print their game/system interface in a different typeface at body size
+ * ("New Quest: …", stat screens, blue boxes). Anything set in another font at a
+ * size close to the prose is treated as that separate voice; headings (all
+ * caps, much larger) and footnotes (much smaller) are not.
+ */
+function recordVoiceHint(record: LineRecord, body: { style: string; size: number }): string | null {
+  if (!body.style || record.style === body.style) return null;
+  if (body.size > 0 && (record.size < body.size * 0.85 || record.size > body.size * 1.7)) return null;
+  if (record.text.length < 3) return null;
+  if (!/[a-z]{2}/.test(record.text)) return null;
+  return SYSTEM_VOICE_KEY;
+}
+
+/**
+ * Turn styled lines into paragraph blocks, carrying the font-derived voice hint
+ * along with them. Paragraph breaks come from the page geometry (a baseline gap
+ * larger than the leading, or an indented first line after a finished
+ * sentence) and from a change of typeface.
+ */
+function blocksFromRecords(records: LineRecord[], body: { style: string; size: number }): ContentBlock[] {
+  const pageLeft = new Map<number, number>();
+  for (const record of records) {
+    pageLeft.set(record.pageNumber, Math.min(pageLeft.get(record.pageNumber) ?? record.x, record.x));
+  }
+  const blocks: ContentBlock[] = [];
+  let current: { texts: string[]; hint: string | null } | null = null;
+  let previous: LineRecord | null = null;
+  const finish = () => {
+    if (!current) return;
+    const text = cleanLine(current.texts.join(' '));
+    if (text) {
+      const block: ContentBlock = { kind: 'paragraph', text, emphasis: false };
+      if (current.hint) block.voiceHint = current.hint;
+      blocks.push(block);
+    }
+    current = null;
+  };
+  for (const record of records) {
+    const hint = recordVoiceHint(record, body);
+    const left = pageLeft.get(record.pageNumber) ?? record.x;
+    const indented = record.x - left > record.h * 0.6;
+    const sentenceEnded = Boolean(previous && /[.!?\u2026"'\u201d\u2019)]$/.test(previous.text));
+    const samePage = Boolean(previous && previous.pageNumber === record.pageNumber);
+    const paragraphGap = Boolean(previous && samePage && previous.y - record.y > record.h * 1.55);
+    const continuesAcrossPage = Boolean(previous && !samePage && !sentenceEnded);
+    const startsParagraph =
+      !current ||
+      current.hint !== hint ||
+      paragraphGap ||
+      (indented && sentenceEnded) ||
+      (Boolean(previous) && !samePage && sentenceEnded);
+    if (startsParagraph && !continuesAcrossPage) finish();
+    if (!current) current = { texts: [], hint };
+    current.texts.push(record.text);
+    previous = record;
+  }
+  finish();
+  return blocks;
 }
 
 function pdfChapterUrl(bookId: string, filename: string, index: number): string {
@@ -354,17 +502,25 @@ export async function extractPdfBook(bytes: Uint8Array, filename: string, settin
     for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
       const page = await pdf.getPage(pageNumber);
       const content = await page.getTextContent();
-      const text = pageTextFromItems(content.items as unknown[]);
+      const extracted = pageFromItems(content.items as unknown[], pageNumber);
       page.cleanup();
-      extractedChars += text.length;
+      extractedChars += extracted.text.length;
       if (extractedChars > MAX_EXTRACTED_TEXT) throw new Error('This PDF contains more than 8 MB of text. Choose a shorter book or split the file first.');
-      rawPages.push({ pageNumber, text });
+      rawPages.push(extracted);
     }
 
     const pages = removeLikelyHeadersAndFooters(rawPages);
+    const body = bodyStyleOf(pages);
     const candidates = chapterMarkers(pages);
     const markers = substantialMarkers(pages, candidates);
     if (!markers.length) {
+      if (process.env.VOICE_READER_PDF_DEBUG) {
+        console.error('[pdf-debug]', JSON.stringify({
+          body,
+          candidates,
+          pages: pages.map((page) => ({ records: page.records.length, lines: linesOf(page.text).length, text: page.text.slice(0, 400) })),
+        }, null, 1));
+      }
       throw new Error('No substantial chapter heading was found in this PDF. The file may be scanned images or use an unusual chapter format.');
     }
 
@@ -374,8 +530,8 @@ export async function extractPdfBook(bytes: Uint8Array, filename: string, settin
     for (let index = 0; index < markers.length; index++) {
       const marker = markers[index]!;
       const next = markers[index + 1];
-      const contentLines = sliceMarkerLines(pages, marker, next);
-      const fullText = contentLines.join(' ').replace(/\s+/g, ' ').trim();
+      const blocks = blocksFromRecords(sliceMarkerRecords(pages, marker, next), body);
+      const fullText = blocks.map((block) => block.text).join(' ').trim();
       if (fullText.length < 80) continue;
       const chapter: Chapter = {
         url: pdfChapterUrl(bookId, safeName, chapters.length),
@@ -385,7 +541,7 @@ export async function extractPdfBook(bytes: Uint8Array, filename: string, settin
         author: null,
         nextChapterUrl: null,
         fetchedAt: new Date().toISOString(),
-        blocks: [{ kind: 'paragraph', text: fullText, emphasis: false } satisfies ContentBlock],
+        blocks: blocks.length ? blocks : [{ kind: 'paragraph', text: fullText, emphasis: false } satisfies ContentBlock],
         rawHtmlHash: hashString(`${id}:${chapters.length}:${marker.title}`),
       };
       chapters.push(await processChapter(chapter, { settings }));

@@ -127,3 +127,51 @@ test('PDF import returns every substantial chapter and links them for Next chapt
   assert.equal(result.chapter.nextChapterUrl, result.chapters[1].url);
   assert.match(result.chapters[1].sentences[0].text, /^The second chapter/);
 });
+
+// One page laid out with two typefaces: F1 (Helvetica) carries the prose and
+// F2 (Courier) stands in for the book's game/system interface.
+function layoutPdf(lines) {
+  const escape = (text) => text.replace(/[()]/g, (character) => String.fromCharCode(92) + character);
+  const body = lines.map((line, index) => {
+    const font = line.font === 'F2' ? '/F2 12 Tf' : '/F1 12 Tf';
+    const move = index === 0 ? '72 730 Td' : `0 -${line.dy ?? 18} Td`;
+    return `${font} ${move} (${escape(line.text)}) Tj`;
+  }).join(' ');
+  const stream = `BT ${body} ET`;
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [5 0 R] /Count 1 >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  objects.forEach((object, index) => { offsets[index + 1] = pdf.length; pdf += `${index + 1} 0 obj\n${object}\nendobj\n`; });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return new TextEncoder().encode(pdf);
+}
+
+test('PDF import gives the system-interface font its own voice and keeps paragraphs apart', async () => {
+  // Regression: every chapter arrived as a single paragraph, so a character
+  // named anywhere in the chapter was given every unattributed line in it, and
+  // the book's different typefaces all read in the narrator's voice.
+  const result = await extractPdfChapter(layoutPdf([
+    { text: 'Chapter 1' },
+    { text: 'Jason woke face down in the grass with no idea where he was or how he had got there.' },
+    { text: 'He pushed himself up and looked around the clearing for something familiar.' },
+    { text: 'New Quest: Stranger in a Strange Land. Objective: explore the hedge maze. Reward: pants.', font: 'F2' },
+    { text: 'A blue box of text hovered in the air in front of his face until he waved it away.', dy: 40 },
+  ]), 'system-font.pdf', defaultSettings);
+  const chapter = result.chapters[0];
+  const systemBlocks = chapter.blocks.filter((block) => block.voiceHint === 'system');
+  assert.equal(systemBlocks.length, 1);
+  assert.match(systemBlocks[0].text, /^New Quest/);
+  assert.ok(chapter.blocks.length >= 3, `paragraphs stay separate (${chapter.blocks.length})`);
+  assert.equal(chapter.sentences.find((sentence) => sentence.text.startsWith('New Quest')).speakerId, 'system');
+  assert.equal(chapter.sentences.find((sentence) => sentence.text.startsWith('Jason woke')).speakerId, null);
+});

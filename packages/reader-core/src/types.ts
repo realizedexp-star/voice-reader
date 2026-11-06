@@ -28,6 +28,9 @@ export interface ContentBlock {
   text: string;
   /** True when the source HTML marked this block with <em>/<i>/<strong>/<b>. */
   emphasis: boolean;
+  /** Voice key for a block printed as a separate voice, e.g. a PDF's system
+   *  interface font. Sentences inherit it as their speaker id. */
+  voiceHint?: string | null;
   /** e.g. for authorNote: 'Translator note'. */
   label?: string;
 }

@@ -26,6 +26,10 @@ This repository includes `render.yaml` for a one-service Render Blueprint. To de
 
 The free Render plan is suitable for trying the app, but its filesystem is ephemeral: server-side accounts, server cache, and server positions can be lost on a restart or deploy. The app's browser-local chapter/audio cache and local position still work on the phone. For durable server data, use a paid Render persistent disk mounted at `/var/data` and set `VOICE_READER_DATA=/var/data`, or migrate account/cache storage to a managed database before relying on cross-device sync.
 
+### Progress without an account or a paid disk
+
+Reading position, voice assignments and imported PDF books are kept **in the browser** (localStorage for settings and positions, IndexedDB for the imported book and its chapters). They survive restarts and redeploys of a free service, need no login, and cost nothing. The home screen lists books imported on this device under **Saved on this device**; opening one restores the full chapter list and jumps back to the saved chapter and sentence. This is per-browser storage, not sync: another phone or browser, or clearing site data, starts fresh.
+
 The home screen has three source modes: Royal Road, Novel Phoenix, and **Upload PDF**. PDF import is local-user initiated, accepts text PDFs up to 16 MB, skips cover/front matter/table-of-contents pages, detects the first substantial chapter, and begins at the first word after that heading. Scanned image-only PDFs need OCR before import; the app never tries to bypass DRM or access controls. Persistent disks are not available on Render's free web services.
 
 Render supplies `PORT` automatically; the server listens on it and binds to `0.0.0.0`. No custom domain is needed—the generated Render URL already uses HTTPS. A custom domain can be added later.

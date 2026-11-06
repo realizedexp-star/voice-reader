@@ -35,6 +35,7 @@ const state = {
   story: null,             // StoryInfo
   storyUrl: null,
   pdfChapters: {},         // imported PDF chapter URL -> annotated chapter
+  books: [],               // imported books kept on this device (IndexedDB)
   chapter: null,           // annotated chapter
   chapterUrl: null,
   positions: {},           // storyKey -> SavedPosition
@@ -112,11 +113,11 @@ class ApiError extends Error {
 }
 
 const LOCAL_DB_NAME = 'voice-reader-cache-v2';
-const LOCAL_DB_VERSION = 1;
+const LOCAL_DB_VERSION = 2; // v2 adds the imported-book store
 const CHAPTER_CACHE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 let localDbPromise = null;
 
-function openLocalDb() {
+function openLocalDb(attempt = 0) {
   if (!('indexedDB' in window)) return Promise.resolve(null);
   if (localDbPromise) return localDbPromise;
   localDbPromise = new Promise((resolve) => {
@@ -126,11 +127,26 @@ function openLocalDb() {
         const db = request.result;
         if (!db.objectStoreNames.contains('chapters')) db.createObjectStore('chapters', { keyPath: 'key' });
         if (!db.objectStoreNames.contains('audio')) db.createObjectStore('audio', { keyPath: 'key' });
+        if (!db.objectStoreNames.contains('books')) db.createObjectStore('books', { keyPath: 'key' });
       };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => resolve(null);
-      request.onblocked = () => resolve(null);
+      request.onsuccess = () => {
+        const db = request.result;
+        // Another tab opening a newer schema must not stay blocked behind this
+        // connection, and this page must reopen instead of using a stale handle.
+        db.onversionchange = () => { db.close(); localDbPromise = null; };
+        resolve(db);
+      };
+      request.onerror = () => { localDbPromise = null; resolve(null); };
+      request.onblocked = () => {
+        // An older tab is still holding the previous schema. That resolves by
+        // itself once it reloads, so retry instead of disabling local storage
+        // (saved books and positions) for the rest of the session.
+        localDbPromise = null;
+        if (attempt >= 3) return resolve(null);
+        setTimeout(() => resolve(openLocalDb(attempt + 1)), 600);
+      };
     } catch {
+      localDbPromise = null;
       resolve(null);
     }
   });
@@ -535,6 +551,7 @@ async function boot() {
   if (!tokenOk && !state.user) state.user = null;
 
   loadLocalPositions();
+  await loadSavedBooks();
   state.view = 'home';
   render();
 }
@@ -798,6 +815,7 @@ function renderHome() {
               <span class="hint">You get the full chapter list · text PDFs up to 16 MB · scanned PDFs need OCR first</span>
             </div>
           </div>`}
+        ${savedBooksSection()}
         <div id="story-area"></div>
       </div>
     </main>`);
@@ -833,7 +851,85 @@ function renderHome() {
     });
   }
 
+  $$('[data-saved-book]', app).forEach((node) => node.addEventListener('click', () => { void openSavedBook(node.dataset.savedBook); }));
+  const forgetBtn = $('#btn-forget-books', app);
+  if (forgetBtn) forgetBtn.addEventListener('click', () => { void forgetSavedBooks(); });
+
   if (story) renderStoryArea($('#story-area', app));
+}
+
+// ---------------------------------------------------------------------------
+// Imported books kept on this device (no account, no server storage)
+// ---------------------------------------------------------------------------
+
+const SAVED_BOOK_INDEX = '__index__';
+const SAVED_BOOK_LIMIT = 6;
+
+function savedBooksSection() {
+  const books = Array.isArray(state.books) ? state.books : [];
+  if (!books.length) return '';
+  const rows = books.map((book) => {
+    const position = state.positions[book.key];
+    const where = position?.chapterUrl
+      ? ` · continue at ${chapterLabel(position.chapterUrl).toLowerCase()}, sentence ${position.sentenceIndex + 1}`
+      : '';
+    return `<button class="chapter-item" data-saved-book="${esc(book.key)}">
+      <span class="num">📖</span>
+      <span class="ttl">
+        <span class="line1">${esc(book.title || 'Imported book')}</span>
+        <span class="line2">${book.chapterCount} chapters${esc(where)}</span>
+      </span>
+      <span class="play-ico">▶</span>
+    </button>`;
+  }).join('');
+  return `<section class="saved-books" aria-label="Books saved on this device">
+    <div class="saved-books-head"><strong>Saved on this device</strong><span>No account needed — this browser keeps the book and your place.</span></div>
+    <div class="chapter-list">${rows}</div>
+    <button class="btn btn-ghost btn-sm" id="btn-forget-books">Forget saved books</button>
+  </section>`;
+}
+
+async function saveImportedBook(chapters, story) {
+  const key = storyKeyFor(story.url);
+  const savedAt = Date.now();
+  await localCachePut('books', `book:${key}`, { story, chapters, savedAt }, SAVED_BOOK_LIMIT);
+  const index = (await localCacheGet('books', SAVED_BOOK_INDEX)) || [];
+  const summary = { key, title: story.title || 'Imported book', chapterCount: chapters.length, savedAt };
+  state.books = [summary, ...index.filter((book) => book.key !== key)].slice(0, SAVED_BOOK_LIMIT);
+  await localCachePut('books', SAVED_BOOK_INDEX, state.books, SAVED_BOOK_LIMIT + 1);
+}
+
+async function loadSavedBooks() {
+  const index = await localCacheGet('books', SAVED_BOOK_INDEX);
+  state.books = Array.isArray(index) ? index : [];
+}
+
+async function openSavedBook(key) {
+  const record = await localCacheGet('books', `book:${key}`);
+  if (!record?.chapters?.length || !record.story) {
+    toast('That saved book is no longer in this browser. Import the PDF again.', 'err');
+    return;
+  }
+  stopPlayback();
+  state.sourceMode = 'pdf';
+  state.storyUrl = null;
+  state.pdfChapters = Object.fromEntries(record.chapters.map((item) => [item.url, item]));
+  state.story = record.story;
+  state.chapter = null;
+  state.chapterUrl = null;
+  state._resumeHandled = false;
+  showHome();
+}
+
+async function forgetSavedBooks() {
+  const books = Array.isArray(state.books) ? state.books : [];
+  if (!books.length) return;
+  if (!window.confirm(`Remove the ${books.length === 1 ? 'saved book' : `${books.length} saved books`} from this browser? Your reading position stays, but you will need the PDF again.`)) return;
+  for (const book of books) await localCacheDelete('books', `book:${book.key}`);
+  await localCacheDelete('books', SAVED_BOOK_INDEX);
+  state.books = [];
+  renderHome();
+  toastOk('Saved books removed from this browser.');
 }
 
 async function findStory(url) {
@@ -875,9 +971,14 @@ function isChapterLike(url) {
   return /\/chapter\/\d+/.test(url) || /\/chapter-\d+/.test(url);
 }
 
+// Bump this whenever the importer changes shape (blocks, styling, chapters).
+// Without it, re-importing the same file reused the previous parse from
+// IndexedDB and kept showing the old, broken chapter structure.
+const PDF_PARSER_VERSION = 'pdf-v3-styled-lines';
+
 function pdfCacheKey(file) {
   return localFingerprint([
-    'pdf-v2-multi-chapter', file.name, file.size, file.lastModified,
+    PDF_PARSER_VERSION, file.name, file.size, file.lastModified,
     state.settings?.baseRate, state.settings?.expressiveness,
     state.settings?.dialogueShift, state.settings?.dialogueVoicing,
     state.settings?.emphasisOn, JSON.stringify(state.settings?.characterVoices || {}),
@@ -936,6 +1037,10 @@ async function importPdf(file, button) {
       hasMore: false,
       nextPageUrl: null,
     };
+    // Keep the imported book on this device. Free hosting wipes the server's
+    // filesystem on every restart and the reader may never sign in, so the
+    // book, its chapter list and the reading position have to live here.
+    await saveImportedBook(importedChapters, state.story);
     // Land on the chapter list, not inside chapter one. A book with a hundred
     // chapters is unusable if the only way in is "next chapter" from the start,
     // and the list marks the chapter the reader left off in.

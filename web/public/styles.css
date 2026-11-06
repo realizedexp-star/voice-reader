@@ -1221,3 +1221,24 @@ html::after { opacity: 0.045; }
   .play-btn { width: 58px; height: 58px; }
   .audio-seek { padding-inline: 0; }
 }
+
+/* Imported books kept in this browser — shown above the chapter picker. */
+.saved-books {
+  margin-top: 18px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.saved-books-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.saved-books-head strong { color: var(--green-700); }
+.saved-books-head span { color: var(--muted); font-size: 12px; }
+.saved-books .chapter-list { max-height: 300px; overflow-y: auto; }
+.saved-books #btn-forget-books { margin-top: 12px; }
