@@ -794,8 +794,8 @@ function renderHome() {
             </label>
             <input id="pdf-input" type="file" accept="application/pdf,.pdf" hidden />
             <div class="pdf-actions">
-              <button class="btn btn-green" id="btn-import-pdf" disabled>Start at chapter one</button>
-              <span class="hint">Text PDFs up to 16 MB · scanned image PDFs need OCR first</span>
+              <button class="btn btn-green" id="btn-import-pdf" disabled>Import book</button>
+              <span class="hint">You get the full chapter list · text PDFs up to 16 MB · scanned PDFs need OCR first</span>
             </div>
           </div>`}
         <div id="story-area"></div>
@@ -895,7 +895,7 @@ async function importPdf(file, button) {
   }
   button.disabled = true;
   button.setAttribute('aria-busy', 'true');
-  button.textContent = 'Finding chapter one…';
+  button.textContent = 'Reading the PDF and its chapter list…';
   const key = pdfCacheKey(file);
   try {
     let result = await localCacheGet('chapters', key, 0);
@@ -936,24 +936,26 @@ async function importPdf(file, button) {
       hasMore: false,
       nextPageUrl: null,
     };
-    state.chapter = chapter;
-    state.chapterUrl = chapter.url;
+    // Land on the chapter list, not inside chapter one. A book with a hundred
+    // chapters is unusable if the only way in is "next chapter" from the start,
+    // and the list marks the chapter the reader left off in.
+    state.chapter = null;
+    state.chapterUrl = null;
     state.currentIndex = 0;
     state.resumeOffsetMs = 0;
     state.resumeOffsetIndex = null;
-    state._resumeHandled = true;
-    ensureCharacterVoiceAssignments();
-    state.view = 'reader';
-    render();
-    window.scrollTo(0, 0);
-    highlightSentence(0, true);
-    toastOk(`Ready at the first word of ${result.firstChapter || 'the first chapter'}.`);
+    state._resumeHandled = false;
+    showHome();
+    const card = $('#story-area .story-card');
+    if (card) card.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    const firstLabel = result.firstChapter ? ` It starts at “${result.firstChapter}”.` : '';
+    toastOk(`Imported ${importedChapters.length} chapters — pick one to start.${firstLabel}`);
   } catch (err) {
     reportError('PDF import', err);
   } finally {
     button.disabled = false;
     button.removeAttribute('aria-busy');
-    button.textContent = 'Start at chapter one';
+    button.textContent = 'Import book';
   }
 }
 
@@ -990,16 +992,26 @@ function renderStoryArea(area) {
   if (!story) return;
   const key = storyKeyFor(story.url);
   const resumed = state.positions[key];
+  // Where the reader left off, so a long imported book offers a way straight
+  // back into it instead of "start at chapter one and click forward".
+  const resumedChapter = resumed ? story.chapters.find((c) => c.url === resumed.chapterUrl) : null;
 
   const list = story.chapters
     .map((c) => {
       const isResumed = resumed && resumed.chapterUrl === c.url;
+      const title = c.title || c.label;
+      // The number badge already shows the chapter number, so drop a leading
+      // "12. " from the title rather than printing it twice.
+      const heading = c.number != null ? title.replace(new RegExp(`^${c.number}[.)]\\s*`), '') : title;
+      // A second line that repeats the title is noise (PDF chapters are titled
+      // "1. Strange Business" for both). Only show a subtitle when it differs.
+      const subtitle = isResumed ? `resume from sentence ${resumed.sentenceIndex + 1}` : (c.label && c.label !== title ? c.label : '');
       return `
         <button class="chapter-item${isResumed ? ' resumed' : ''}" data-url="${esc(c.url)}" data-label="${esc(c.label)}">
           <span class="num">${c.number != null ? c.number : '▶'}</span>
           <span class="ttl">
-            <span class="line1">${esc(c.title || c.label)}</span>
-            <span class="line2">${isResumed ? `resume from sentence ${resumed.sentenceIndex + 1}` : esc(c.label)}</span>
+            <span class="line1">${esc(heading)}</span>
+            ${subtitle ? `<span class="line2">${esc(subtitle)}</span>` : ''}
           </span>
           <span class="play-ico">▶</span>
         </button>`;
@@ -1020,6 +1032,7 @@ function renderStoryArea(area) {
           </div>
         </div>
         <div class="row">
+          ${resumedChapter ? `<button class="btn btn-green" id="btn-resume-chapter">▶ Continue · ${esc(resumedChapter.number != null ? `Chapter ${resumedChapter.number}` : resumedChapter.label)}</button>` : ''}
           ${state.pendingChapterUrl ? `<button class="btn btn-green" id="btn-play-now">▶ Play the pasted chapter</button>` : ''}
         </div>
       </div>
@@ -1069,6 +1082,24 @@ function renderStoryArea(area) {
       state.pendingChapterUrl = null;
       openChapter(url, {});
     });
+  }
+
+  const resumeBtn = $('#btn-resume-chapter', area);
+  if (resumeBtn) {
+    resumeBtn.addEventListener('click', () =>
+      openChapter(resumed.chapterUrl, { fromIndex: resumed.sentenceIndex }));
+  }
+
+  // Open the list scrolled to the chapter the reader left off in, so resuming a
+  // hundred-chapter book does not start with a hunt through the list.
+  if (resumed) {
+    const active = $('.chapter-item.resumed', listEl);
+    if (active) {
+      // Measure against the list itself: the row's offsetParent is the page, not
+      // the scrolling list, so offsetTop alone lands in the wrong place.
+      const rowTop = active.getBoundingClientRect().top - listEl.getBoundingClientRect().top + listEl.scrollTop;
+      listEl.scrollTop = Math.max(0, rowTop - listEl.clientHeight / 2);
+    }
   }
 }
 

@@ -24,6 +24,52 @@ function onePagePdf(lines) {
   return new TextEncoder().encode(pdf);
 }
 
+// Multi-page variant, for books whose chapter map only makes sense across pages
+// (a numbered contents page followed by one page per chapter).
+function multiPagePdf(pages) {
+  const fontObject = 3;
+  const pageObjectStart = 4;
+  const contentObjectStart = pageObjectStart + pages.length;
+  const objects = [];
+  objects[0] = '<< /Type /Catalog /Pages 2 0 R >>';
+  objects[1] = `<< /Type /Pages /Kids [${pages.map((_, index) => `${pageObjectStart + index} 0 R`).join(' ')}] /Count ${pages.length} >>`;
+  objects[2] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+  pages.forEach((lines, index) => {
+    objects[pageObjectStart - 1 + index] =
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontObject} 0 R >> >> /Contents ${contentObjectStart + index} 0 R >>`;
+    const stream = `BT /F1 12 Tf 72 730 Td ${lines.map((line, i) => `(${line.replace(/[()\\]/g, '\\$&')}) Tj ${i < lines.length - 1 ? '0 -18 Td' : ''}`).join(' ')} ET`;
+    objects[contentObjectStart - 1 + index] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`;
+  });
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  objects.forEach((object, index) => { offsets[index + 1] = pdf.length; pdf += `${index + 1} 0 obj\n${object}\nendobj\n`; });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return new TextEncoder().encode(pdf);
+}
+
+test('PDF import maps chapters from the book’s own numbered contents list', async () => {
+  // Regression: a book that heads every chapter with just its title (no
+  // "Chapter" word, and letterspaced in the PDF) imported with no chapters at
+  // all. Its contents list is the chapter map.
+  const titles = ['Strange Business', 'Of Course Magic is a Thing', 'Local Cuisine', 'Cannibals and Spelunking', 'Wizard'];
+  const spaced = (title) => title.toUpperCase().split('').join(' ').replace(/\s+/g, ' ').trim();
+  // Two short lines per page: a single very long line is clipped at the page
+  // edge by the PDF reader, which would leave the chapter under the 80
+  // characters the importer needs to treat it as substantial.
+  const body = (n) => [
+    `Prose number ${n} runs long enough to count as a real chapter rather than front matter.`,
+    'It keeps going for a while after that, so the importer reads it as substantial.',
+  ];
+  const pages = [['CONTENTS', ...titles.map((title, index) => `${index + 1}. ${title}`)]];
+  titles.forEach((title, index) => pages.push([spaced(title), ...body(index + 1)]));
+  const result = await extractPdfChapter(multiPagePdf(pages), 'titled-book.pdf', defaultSettings);
+  assert.deepEqual(result.chapters.map((chapter) => chapter.title), titles.map((title, index) => `${index + 1}. ${title}`));
+  result.chapters.forEach((chapter, index) => assert.match(chapter.sentences[0].text, new RegExp(`^Prose number ${index + 1} runs`)));
+});
+
 test('PDF import skips contents and starts with first chapter words', async () => {
   const filler = 'A substantial opening paragraph follows here with enough ordinary prose to prove this is a real chapter and not merely a table of contents entry.';
   const bytes = onePagePdf(['Table of Contents', 'Chapter 1 ........ 7', 'Chapter 2 ........ 20', 'Chapter 1', filler]);
