@@ -65,6 +65,10 @@ test('PDF import maps chapters from the book’s own numbered contents list', as
   ];
   const pages = [['CONTENTS', ...titles.map((title, index) => `${index + 1}. ${title}`)]];
   titles.forEach((title, index) => pages.push([spaced(title), ...body(index + 1)]));
+  // The advertising page after the story is headed "Epilogue Chapter 8". It used
+  // to be the only heading the detector found, which folded the whole novel into
+  // a single chapter named after the ad.
+  pages.push(['Epilogue Chapter 8', 'Thank you for reading this book. The story continues in the next volume, available now.' ]);
   const result = await extractPdfChapter(multiPagePdf(pages), 'titled-book.pdf', defaultSettings);
   assert.deepEqual(result.chapters.map((chapter) => chapter.title), titles.map((title, index) => `${index + 1}. ${title}`));
   result.chapters.forEach((chapter, index) => assert.match(chapter.sentences[0].text, new RegExp(`^Prose number ${index + 1} runs`)));
@@ -155,6 +159,100 @@ function layoutPdf(lines) {
   pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
   return new TextEncoder().encode(pdf);
 }
+
+// Each page embeds its own pair of font faces, the way real books embed a fresh
+// subset per chapter: the same prose is `g_d0_f9` on one page and `g_d0_f27` on
+// the next.
+function perPageFontPdf(pages) {
+  const bodyFaces = ['Helvetica', 'Times-Roman', 'Helvetica-Bold'];
+  const escape = (text) => text.replace(/[()]/g, (character) => String.fromCharCode(92) + character);
+  const objects = [];
+  const pageRefs = [];
+  objects[0] = '<< /Type /Catalog /Pages 2 0 R >>';
+  pages.forEach((page, index) => {
+    const bodyId = 3 + index * 5;
+    const systemId = 4 + index * 5;
+    const accentId = 5 + index * 5;
+    const pageId = 6 + index * 5;
+    const contentId = 7 + index * 5;
+    objects[bodyId - 1] = `<< /Type /Font /Subtype /Type1 /BaseFont /${bodyFaces[index % bodyFaces.length]} >>`;
+    objects[systemId - 1] = '<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>';
+    objects[accentId - 1] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique >>';
+    objects[pageId - 1] =
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /FB ${bodyId} 0 R /FS ${systemId} 0 R /FA ${accentId} 0 R >> >> /Contents ${contentId} 0 R >>`;
+    const drawn = page.lines.map((line, lineIndex) => {
+      const font = line.font === 'system' ? '/FS 12 Tf' : line.font === 'accent' ? '/FA 12 Tf' : '/FB 12 Tf';
+      const move = lineIndex === 0 ? '72 730 Td' : `0 -${line.dy ?? 18} Td`;
+      return `${font} ${move} (${escape(line.text)}) Tj`;
+    }).join(' ');
+    const stream = `BT ${drawn} ET`;
+    objects[contentId - 1] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`;
+    pageRefs.push(`${pageId} 0 R`);
+  });
+  objects[1] = `<< /Type /Pages /Kids [${pageRefs.join(' ')}] /Count ${pages.length} >>`;
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  objects.forEach((object, index) => { offsets[index + 1] = pdf.length; pdf += `${index + 1} 0 obj\n${object}\nendobj\n`; });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return new TextEncoder().encode(pdf);
+}
+
+test('PDF import measures the prose font per chapter, not once for the whole book', async () => {
+  // Regression: every chapter of this book embeds its own font subset, so a
+  // book-wide body font made later chapters' ordinary prose look like the
+  // game/system typeface and read entire chapters in the system voice.
+  const result = await extractPdfChapter(perPageFontPdf([
+    { lines: [
+      { text: 'Chapter One' },
+      { text: 'The first chapter opens with ordinary prose set in the face this chapter uses for its body text.' },
+      { text: 'New Quest: Stranger in a Strange Land. Objective: explore the hedge maze.', font: 'system' },
+    ] },
+    { lines: [
+      { text: 'Chapter Two' },
+      { text: 'The second chapter continues the story in a different embedded subset of the same typeface.' },
+      { text: 'Ability: [Eye of the Storm] (Storm). Cost: 20 mana. Cooldown: one minute.', font: 'system' },
+    ] },
+    { lines: [
+      { text: 'Chapter Three' },
+      { text: 'A third chapter is set in yet another subset, and its prose is still ordinary narration.' },
+      { text: 'Reward: one magic quintessence gem and a silver rank advancement token.', font: 'system' },
+    ] },
+  ]), 'subset-fonts.pdf', defaultSettings);
+  assert.deepEqual(result.chapters.map((chapter) => chapter.title), ['Chapter One', 'Chapter Two', 'Chapter Three']);
+  result.chapters.forEach((chapter, index) => {
+    const systemBlocks = chapter.blocks.filter((block) => block.voiceHint === 'system');
+    const systemSentences = chapter.sentences.filter((sentence) => sentence.speakerId === 'system');
+    assert.equal(systemBlocks.length, 1, `chapter ${index + 1} has one system block (${systemBlocks.length})`);
+    assert.ok(
+      systemSentences.length >= 1 && systemSentences.every((sentence) => systemBlocks[0].text.includes(sentence.text)),
+      `chapter ${index + 1} keeps prose out of the system voice (${systemSentences.length} system sentences)`,
+    );
+  });
+});
+
+test('PDF import does not give a stray italic run the system voice', async () => {
+  // Regression: a couple of words set in a leftover fallback face ("Gabriel
+  // said.") were treated as the book's system typeface, so ordinary prose was
+  // read in the System voice. Only a face that carries a share of the chapter
+  // is a voice of its own.
+  const result = await extractPdfChapter(perPageFontPdf([
+    { lines: [
+      { text: 'Chapter One' },
+      { text: 'Jason sat down at the table and poured himself a cup of tea while the others argued.' },
+      { text: '“A few minutes.”', font: 'accent', dy: 40 },
+      { text: 'He said nothing else for a while, and the room went quiet around him.', dy: 40 },
+      { text: 'New Quest: Stranger in a Strange Land. Objective: explore the hedge maze.', font: 'system' },
+    ] },
+  ]), 'stray-italic.pdf', defaultSettings);
+  const chapter = result.chapters[0];
+  const systemBlocks = chapter.blocks.filter((block) => block.voiceHint === 'system');
+  assert.equal(systemBlocks.length, 1, `only the quest block is system (${systemBlocks.length})`);
+  assert.match(systemBlocks[0].text, /^New Quest/);
+  assert.equal(chapter.sentences.find((sentence) => sentence.text.includes('A few minutes')).speakerId, null);
+});
 
 test('PDF import gives the system-interface font its own voice and keeps paragraphs apart', async () => {
   // Regression: every chapter arrived as a single paragraph, so a character

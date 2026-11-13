@@ -310,10 +310,23 @@ function contentsMarkers(pages: PageText[], entries: ContentsEntry[], lastPageIn
       const lines = linesOf(pages[pageIndex]!.text);
       for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
         if (pageIndex === cursorPage && lineIndex <= cursorLine) continue;
+        // The entries themselves are printed on these pages ("2. Looking
+        // Forward"); matching one would start the chapter at the contents list
+        // instead of at the chapter, shifting every chapter by one.
+        if (/^\d{1,3}[.)]\s/.test(lines[lineIndex]!)) continue;
         const single = matchKey(lines[lineIndex]!);
         // A long title is often wrapped over two lines.
         const wrapped = matchKey(`${lines[lineIndex]} ${lines[lineIndex + 1] ?? ''}`);
-        const endLine = single === needle ? lineIndex : wrapped === needle ? lineIndex + 1 : -1;
+        // Chapter openers in this book print the drop-cap initial and the number
+        // as their own items above a letterspaced title, so the line can carry a
+        // stray prefix ("J" + "1" + "A Q U E S T I O N …"). Accept a line that
+        // ends with the entry's words.
+        // Only a short prefix is tolerated (the drop-cap letter and the chapter
+        // number). Allowing any prefix matched "CONTENTS 1. Strange Business"
+        // and started the first chapter at the contents list itself.
+        const matchesEntry = (key: string) =>
+          key === needle || (needle.length > 8 && key.endsWith(needle) && key.length - needle.length <= 3);
+        const endLine = matchesEntry(single) ? lineIndex : matchesEntry(wrapped) ? lineIndex + 1 : -1;
         if (endLine < 0) continue;
         const marker: ChapterMarker = { pageIndex, lineIndex: endLine, title: `${entry.number}. ${entry.title}` };
         if (lineIndex <= 1) {
@@ -342,13 +355,16 @@ function chapterMarkers(pages: PageText[]): ChapterMarker[] {
   // unnumbered prologue, interlude and epilogue that such books also contain.
   // The contents map is for books that head chapters with nothing but a title.
   const fromHeadings = headingMarkers(pages);
-  if (fromHeadings.length) return fromHeadings;
   const contents = contentsEntries(pages);
-  if (contents) {
-    const fromContents = contentsMarkers(pages, contents.entries, contents.lastPageIndex);
-    if (fromContents?.length) return fromContents;
-  }
-  return [];
+  const fromContents = contents ? contentsMarkers(pages, contents.entries, contents.lastPageIndex) : null;
+  // A book's own contents list knows every chapter, while the generic detector
+  // can end up with a single stray heading-shaped line from the advertising
+  // pages at the back ("Epilogue Chapter 8" above "Thank you for reading"),
+  // which used to swallow the entire novel into one chapter. Prefer whichever
+  // map accounts for more chapters.
+  if (fromContents?.length && fromContents.length > fromHeadings.length) return fromContents;
+  if (fromHeadings.length) return fromHeadings;
+  return fromContents ?? [];
 }
 
 function headingMarkers(pages: PageText[]): ChapterMarker[] {
@@ -401,20 +417,53 @@ function substantialMarkers(pages: PageText[], candidates: ChapterMarker[]): Cha
   });
 }
 
-/** Font + size that carries most of the book's words (the body prose). */
-function bodyStyleOf(pages: PageText[]): { style: string; size: number } {
+/**
+ * Font + size that carries most of a run of lines (its body prose).
+ *
+ * Measured per chapter rather than per book: PDF producers embed a fresh font
+ * subset for each chapter, so a book-wide winner (`g_d0_f72` here) made every
+ * other chapter's ordinary prose look like a second typeface and pushed whole
+ * chapters into the system voice — 17,620 of 18,176 sentences in one book.
+ */
+function bodyStyleOfRecords(records: LineRecord[]): { style: string; size: number } {
   const weights = new Map<string, number>();
   const sizes = new Map<string, number>();
-  for (const page of pages) {
-    for (const record of page.records) {
-      if (record.text.length < 12) continue;
-      weights.set(record.style, (weights.get(record.style) ?? 0) + record.text.length);
-      sizes.set(record.style, record.size);
-    }
+  for (const record of records) {
+    if (record.text.length < 12) continue;
+    weights.set(record.style, (weights.get(record.style) ?? 0) + record.text.length);
+    sizes.set(record.style, record.size);
   }
   const winner = [...weights.entries()].sort((a, b) => b[1] - a[1])[0];
   if (!winner) return { style: '', size: 0 };
   return { style: winner[0], size: sizes.get(winner[0]) ?? 0 };
+}
+
+function bodyStyleOf(pages: PageText[]): { style: string; size: number } {
+  return bodyStyleOfRecords(pages.flatMap((page) => page.records));
+}
+
+/**
+ * The typefaces that carry a real share of a chapter's words.
+ *
+ * A book prints its game/system interface in another face for whole paragraphs.
+ * A stray italic or fallback run of two words ("Gabriel said.") is set in a
+ * different face too, but it is not a voice of its own: treating every face as
+ * one put ordinary prose into the system voice.
+ */
+function systemStylesOfRecords(records: LineRecord[], body: { style: string; size: number }): Set<string> {
+  const styles = new Set<string>();
+  if (!body.style) return styles;
+  const weights = new Map<string, number>();
+  let total = 0;
+  for (const record of records) {
+    total += record.text.length;
+    weights.set(record.style, (weights.get(record.style) ?? 0) + record.text.length);
+  }
+  const minShare = Math.max(60, total * 0.01);
+  for (const [style, chars] of weights) {
+    if (style !== body.style && chars >= minShare) styles.add(style);
+  }
+  return styles;
 }
 
 /**
@@ -423,8 +472,8 @@ function bodyStyleOf(pages: PageText[]): { style: string; size: number } {
  * size close to the prose is treated as that separate voice; headings (all
  * caps, much larger) and footnotes (much smaller) are not.
  */
-function recordVoiceHint(record: LineRecord, body: { style: string; size: number }): string | null {
-  if (!body.style || record.style === body.style) return null;
+function recordVoiceHint(record: LineRecord, body: { style: string; size: number }, systemStyles: Set<string>): string | null {
+  if (!systemStyles.has(record.style)) return null;
   if (body.size > 0 && (record.size < body.size * 0.85 || record.size > body.size * 1.7)) return null;
   if (record.text.length < 3) return null;
   if (!/[a-z]{2}/.test(record.text)) return null;
@@ -437,7 +486,7 @@ function recordVoiceHint(record: LineRecord, body: { style: string; size: number
  * larger than the leading, or an indented first line after a finished
  * sentence) and from a change of typeface.
  */
-function blocksFromRecords(records: LineRecord[], body: { style: string; size: number }): ContentBlock[] {
+function blocksFromRecords(records: LineRecord[], body: { style: string; size: number }, systemStyles: Set<string>): ContentBlock[] {
   const pageLeft = new Map<number, number>();
   for (const record of records) {
     pageLeft.set(record.pageNumber, Math.min(pageLeft.get(record.pageNumber) ?? record.x, record.x));
@@ -456,7 +505,7 @@ function blocksFromRecords(records: LineRecord[], body: { style: string; size: n
     current = null;
   };
   for (const record of records) {
-    const hint = recordVoiceHint(record, body);
+    const hint = recordVoiceHint(record, body, systemStyles);
     const left = pageLeft.get(record.pageNumber) ?? record.x;
     const indented = record.x - left > record.h * 0.6;
     const sentenceEnded = Boolean(previous && /[.!?\u2026"'\u201d\u2019)]$/.test(previous.text));
@@ -530,7 +579,10 @@ export async function extractPdfBook(bytes: Uint8Array, filename: string, settin
     for (let index = 0; index < markers.length; index++) {
       const marker = markers[index]!;
       const next = markers[index + 1];
-      const blocks = blocksFromRecords(sliceMarkerRecords(pages, marker, next), body);
+      const records = sliceMarkerRecords(pages, marker, next);
+      const chapterBody = bodyStyleOfRecords(records);
+      const effectiveBody = chapterBody.style ? chapterBody : body;
+      const blocks = blocksFromRecords(records, effectiveBody, systemStylesOfRecords(records, effectiveBody));
       const fullText = blocks.map((block) => block.text).join(' ').trim();
       if (fullText.length < 80) continue;
       const chapter: Chapter = {
