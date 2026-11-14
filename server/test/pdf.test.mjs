@@ -273,3 +273,74 @@ test('PDF import gives the system-interface font its own voice and keeps paragra
   assert.equal(chapter.sentences.find((sentence) => sentence.text.startsWith('New Quest')).speakerId, 'system');
   assert.equal(chapter.sentences.find((sentence) => sentence.text.startsWith('Jason woke')).speakerId, null);
 });
+
+// One page with every line placed by hand, the way a book indents the box its
+// quest logs and stat screens are printed in.
+function positionedPdf(lines) {
+  const escape = (text) => text.replace(/[()]/g, (character) => String.fromCharCode(92) + character);
+  const drawn = lines.map((line) => `/F1 12 Tf 1 0 0 1 ${line.x} ${line.y} Tm (${escape(line.text)}) Tj`).join(' ');
+  const stream = `BT ${drawn} ET`;
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  objects.forEach((object, index) => { offsets[index + 1] = pdf.length; pdf += `${index + 1} 0 obj\n${object}\nendobj\n`; });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return new TextEncoder().encode(pdf);
+}
+
+test('PDF import reads an inset quest box as the system voice even in the body typeface', async () => {
+  // Regression: books four onwards print their stat screens in the same face as
+  // the prose, so no font distinguishes them and the whole book read in the
+  // narrator's voice. The box's indent is the remaining signal.
+  const result = await extractPdfChapter(positionedPdf([
+    { x: 72, y: 730, text: 'Chapter One' },
+    { x: 72, y: 712, text: 'Jason pushed the door open and stepped into the workshop where Clive was waiting.' },
+    { x: 72, y: 694, text: 'The room smelled of oil and hot metal, and something on the bench was still smoking.' },
+    { x: 100, y: 640, text: 'Item: [Necklace of the Deep] (iron rank, uncommon)' },
+    { x: 100, y: 612, text: 'Effect: Breathe water and ignore the effects of high pressure.' },
+    { x: 72, y: 570, text: 'He put the necklace away and turned back to the smoking bench.' },
+  ]), 'inset-box.pdf', defaultSettings);
+  const chapter = result.chapters[0];
+  const system = chapter.blocks.filter((block) => block.voiceHint === 'system');
+  assert.equal(system.length, 2, `both box lines are system (${system.length})`);
+  assert.match(system[0].text, /^Item:/);
+  assert.match(system[1].text, /^Effect:/);
+  assert.equal(chapter.sentences.find((sentence) => sentence.text.startsWith('Jason pushed')).speakerId, null);
+  assert.equal(chapter.sentences.find((sentence) => sentence.text.startsWith('He put the necklace')).speakerId, null);
+});
+
+test('PDF import maps chapters from a contents list that starts at zero', async () => {
+  // Book twelve numbers its contents "0. Don't Tell Humphrey" and used to import
+  // as a single chapter because the run had to start at 1.
+  const titles = ["Don't Tell Humphrey", "Why He Hasn't", "If We Can't Change For the Better", "We're All Stuck in a Hole", 'A Silent City'];
+  const spaced = (title) => title.toUpperCase().split('').join(' ').replace(/\s+/g, ' ').trim();
+  const body = (n) => [
+    `Prose number ${n} runs long enough to count as a real chapter rather than front matter.`,
+    'It keeps going for a while after that, so the importer reads it as substantial.',
+  ];
+  const pages = [['CONTENTS', ...titles.map((title, index) => `${index}. ${title}`)]];
+  titles.forEach((title, index) => pages.push([spaced(title), ...body(index)]));
+  const result = await extractPdfChapter(multiPagePdf(pages), 'zero-based.pdf', defaultSettings);
+  // Helvetica's standard encoding prints an ASCII apostrophe as a curly one.
+  const printed = (title) => title.replace(/'/g, '’');
+  assert.deepEqual(result.chapters.map((chapter) => chapter.title), titles.map((title, index) => `${index}. ${printed(title)}`));
+});
+
+test('PDF import does not start a chapter at a sentence beginning "introduction,"', async () => {
+  // Book twelve's only chapter was named after a prose line that happened to
+  // open with the word "introduction".
+  const first = 'Jason had read the whole briefing twice before the meeting and still did not understand the plan.';
+  const stray = 'introduction, every fun anecdote, reminded him of all the time he had spent away from home.';
+  const second = 'He closed the folder and looked out of the window at the city below him.';
+  const result = await extractPdfChapter(onePagePdf(['Chapter One', first, stray, second]), 'intro-prose.pdf', defaultSettings);
+  assert.deepEqual(result.chapters.map((chapter) => chapter.title), ['Chapter One']);
+});

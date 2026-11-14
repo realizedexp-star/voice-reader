@@ -217,8 +217,18 @@ function looksLikeTocPage(text: string): boolean {
   return headingLines.length >= 3 || numberedEntries.length >= 3 || leaderLines.length >= 3;
 }
 
+/** A whole line that is nothing but a named section ("Prologue", "Epilogue Chapter 1"). */
+const NAMED_SECTION = /^(?:prologue|epilogue|interlude|foreword|preface|introduction)(?:[\s:.-]+[A-Za-z0-9’'’-]+){0,4}$/i;
+
 function isChapterHeading(line: string): boolean {
-  return CHAPTER_HEADING.test(cleanLine(line));
+  const text = cleanLine(line);
+  if (!CHAPTER_HEADING.test(text)) return false;
+  // The named-section branch is the loose one, so it has to own the whole line.
+  // A prose sentence that merely opens with one of those words ("introduction,
+  // every fun anecdote, reminded him…") used to become the book's only chapter.
+  if (text.length > 48) return false;
+  if (/^(?:prologue|epilogue|interlude|foreword|preface|introduction)\b/i.test(text) && !NAMED_SECTION.test(text)) return false;
+  return true;
 }
 
 function removeLikelyHeadersAndFooters(pages: PageText[]): PageText[] {
@@ -265,7 +275,9 @@ function matchKey(value: string): string {
 function contentsEntries(pages: PageText[]): { entries: ContentsEntry[]; lastPageIndex: number } | null {
   const entries: ContentsEntry[] = [];
   let lastPageIndex = -1;
-  let expected = 1;
+  // Books number their contents from either 0 or 1 ("0. Don't Tell Humphrey"),
+  // so the run's start decides where the sequence begins.
+  let expected = -1;
   for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
     if (!looksLikeTocPage(pages[pageIndex]!.text)) continue;
     const pageEntries: ContentsEntry[] = [];
@@ -276,6 +288,11 @@ function contentsEntries(pages: PageText[]): { entries: ContentsEntry[]; lastPag
       if (title.length >= 2 && title.length <= 120) pageEntries.push({ number: Number(match[1]), title });
     }
     if (!pageEntries.length) continue;
+    if (expected < 0) {
+      const start = pageEntries[0]!.number;
+      if (start !== 0 && start !== 1) continue;
+      expected = start;
+    }
     if (pageEntries[0]!.number !== expected) {
       // A later contents block (an index, or a second book in the file) is not
       // part of the run that already started.
@@ -481,10 +498,11 @@ function recordVoiceHint(record: LineRecord, body: { style: string; size: number
 }
 
 /**
- * Turn styled lines into paragraph blocks, carrying the font-derived voice hint
- * along with them. Paragraph breaks come from the page geometry (a baseline gap
- * larger than the leading, or an indented first line after a finished
- * sentence) and from a change of typeface.
+ * Turn styled lines into paragraph blocks, carrying the voice hint along with
+ * them. Paragraph breaks come from the page geometry (a baseline gap larger than
+ * the leading, or an indented first line after a finished sentence) and from a
+ * change of typeface. The hint comes from that typeface, or — for the books that
+ * print their quest logs in the body face — from the box those lines sit in.
  */
 function blocksFromRecords(records: LineRecord[], body: { style: string; size: number }, systemStyles: Set<string>): ContentBlock[] {
   const pageLeft = new Map<number, number>();
@@ -492,14 +510,22 @@ function blocksFromRecords(records: LineRecord[], body: { style: string; size: n
     pageLeft.set(record.pageNumber, Math.min(pageLeft.get(record.pageNumber) ?? record.x, record.x));
   }
   const blocks: ContentBlock[] = [];
-  let current: { texts: string[]; hint: string | null } | null = null;
+  let current: { texts: string[]; hint: string | null; inset: boolean; maxSize: number } | null = null;
   let previous: LineRecord | null = null;
   const finish = () => {
     if (!current) return;
     const text = cleanLine(current.texts.join(' '));
     if (text) {
       const block: ContentBlock = { kind: 'paragraph', text, emphasis: false };
-      if (current.hint) block.voiceHint = current.hint;
+      // Quest logs and stat screens are printed inside an inset box. When a book
+      // sets them in the body typeface there is no font signal left, and the box
+      // is what remains: every line starts past the paragraph indent, whereas
+      // prose starts at the margin and indents only its first line. Headings and
+      // footnotes are a different size, so they are excluded here.
+      const sizeOk = body.size <= 0 || (current.maxSize <= body.size * 1.35 && current.maxSize >= body.size * 0.8);
+      const boxedVoice = current.inset && sizeOk && text.length >= 8 && /[a-z]{2}/.test(text);
+      const hint = current.hint ?? (boxedVoice ? SYSTEM_VOICE_KEY : null);
+      if (hint) block.voiceHint = hint;
       blocks.push(block);
     }
     current = null;
@@ -508,6 +534,7 @@ function blocksFromRecords(records: LineRecord[], body: { style: string; size: n
     const hint = recordVoiceHint(record, body, systemStyles);
     const left = pageLeft.get(record.pageNumber) ?? record.x;
     const indented = record.x - left > record.h * 0.6;
+    const insetLine = record.x - left >= record.h * 1.6;
     const sentenceEnded = Boolean(previous && /[.!?\u2026"'\u201d\u2019)]$/.test(previous.text));
     const samePage = Boolean(previous && previous.pageNumber === record.pageNumber);
     const paragraphGap = Boolean(previous && samePage && previous.y - record.y > record.h * 1.55);
@@ -519,7 +546,9 @@ function blocksFromRecords(records: LineRecord[], body: { style: string; size: n
       (indented && sentenceEnded) ||
       (Boolean(previous) && !samePage && sentenceEnded);
     if (startsParagraph && !continuesAcrossPage) finish();
-    if (!current) current = { texts: [], hint };
+    if (!current) current = { texts: [], hint, inset: true, maxSize: 0 };
+    current.inset = current.inset && insetLine;
+    current.maxSize = Math.max(current.maxSize, record.h);
     current.texts.push(record.text);
     previous = record;
   }
