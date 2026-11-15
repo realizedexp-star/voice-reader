@@ -97,16 +97,25 @@ function pageFromItems(items: unknown[], pageNumber: number): PageText {
       : (typeof values[3] === 'number' ? Math.abs(values[3]) : 0);
     const hasEol = Boolean(item && typeof item === 'object' && (item as { hasEOL?: unknown }).hasEOL);
     const font = itemFont(item);
-    return { raw, x, y, h, index, hasEol, dropCap: false, style: font.style, size: font.size || h };
-  }).filter((item) => item.raw.trim());
+    const measuredWidth = item && typeof item === 'object' ? (item as { width?: unknown }).width : null;
+    const w = typeof measuredWidth === 'number' && measuredWidth > 0 ? measuredWidth : 0;
+    // Whitespace items are kept: where the PDF prints a space glyph it is the
+    // word separator, and the gap between pieces is only a fallback.
+    return { raw, x, y, h, w, space: !raw.trim(), index, hasEol, dropCap: false, style: font.style, size: font.size || h };
+  }).filter((item) => item.raw.length > 0);
   if (!positioned.length) return { pageNumber, text: '', records: [] };
   if (new Set(positioned.map((item) => item.y)).size < 2) {
     // A page whose items share one baseline has no usable line geometry. Keep
     // one record per printed line anyway: chapter markers and chapter bodies
     // are sliced by line, so a single record per page would hide every heading.
     const style = dominantStyle(positioned);
-    const first = positioned[0]!;
-    const text = positioned.map((item) => item.raw.trim() + (item.hasEol ? '\n' : ' ')).join('').trim();
+    const first = positioned.find((item) => !item.space) ?? positioned[0]!;
+    const printedLines: (typeof positioned)[] = [[]];
+    for (const item of positioned) {
+      printedLines[printedLines.length - 1]!.push(item);
+      if (item.hasEol) printedLines.push([]);
+    }
+    const text = printedLines.map((line) => joinRowText(line)).filter(Boolean).join('\n');
     const records: LineRecord[] = [];
     for (const line of text.split(/\r?\n/)) {
       for (const part of headingSplitParts(cleanLine(line))) {
@@ -158,14 +167,9 @@ function pageFromItems(items: unknown[], pageNumber: number): PageText {
   const records: LineRecord[] = [];
   for (const [, row] of [...rows.entries()].sort(([a], [b]) => b - a)) {
     const sorted = row.sort((a, b) => a.x - b.x || a.index - b.index);
-    let line = '';
-    sorted.forEach((item, index) => {
-      const text = item.raw.trim();
-      // A drop cap runs straight into the rest of its word: "T" + "he" = "The".
-      line += index > 0 && !sorted[index - 1]!.dropCap ? ` ${text}` : text;
-    });
+    const line = joinRowText(sorted);
     const style = dominantStyle(sorted);
-    const first = sorted[0]!;
+    const first = sorted.find((item) => !item.space) ?? sorted[0]!;
     const height = Math.max(...sorted.map((item) => item.h), first.h);
     const size = sorted.find((item) => item.style === style)?.size || height;
     for (const part of headingSplitParts(line)) {
@@ -175,19 +179,91 @@ function pageFromItems(items: unknown[], pageNumber: number): PageText {
   return { pageNumber, text: records.map((record) => record.text).join('\n'), records };
 }
 
+/**
+ * Join the printed pieces of one line, using the gap between them as the word
+ * separator.
+ *
+ * Books set their chapter-opening lead-ins letter by letter, and put the letters
+ * of a word 0.6pt apart while a word gap is around 14pt. Joining every piece with
+ * a space turned "THE STORM KINGDOM" into "T H E S T O R M K I N G D O M" and the
+ * reader spelled it out one letter at a time. A split ligature glyph ("E ffect")
+ * sits at the narrow end too, so it also comes back together here.
+ */
+function joinRowText(row: { raw: string; x: number; w: number; h: number; space?: boolean; dropCap?: boolean }[]): string {
+  let line = '';
+  let previousEnd = Number.NaN;
+  let previousDropCap = false;
+  let previousHeight = 0;
+  let pendingSpace = false;
+  for (const item of row) {
+    if (item.space) {
+      // A printed space glyph is the separator the book actually uses.
+      if (line.length > 0) pendingSpace = true;
+      continue;
+    }
+    const text = item.raw.trim();
+    if (!text) continue;
+    const width = item.w > 0 ? item.w : text.length * (item.h || previousHeight) * 0.5;
+    const gap = item.x - previousEnd;
+    const reference = Math.max(previousHeight, item.h) || 0;
+    // Only when no space glyph sits between two pieces does the gap decide:
+    // letterspaced runs and split ligatures stay tight, word gaps do not.
+    const distanceSpace = Number.isFinite(gap) && gap > reference * 0.25;
+    // A drop cap runs straight into the rest of its word: "T" + "he" = "The".
+    const needsSpace = line.length > 0 && !previousDropCap && (pendingSpace || distanceSpace);
+    line += needsSpace ? ` ${text}` : text;
+    previousEnd = item.x + width;
+    previousDropCap = Boolean(item.dropCap);
+    previousHeight = item.h;
+    pendingSpace = false;
+  }
+  return line;
+}
+
 /** The font that most of a line's characters are printed in. */
 function dominantStyle(items: { style: string; raw: string; dropCap?: boolean }[]): string {
   const weights = new Map<string, number>();
   for (const item of items) {
     // A single drop-cap letter must not outvote the body text it sits in.
-    const weight = item.dropCap ? 0 : item.raw.trim().length + 1;
+    const weight = item.dropCap || !item.raw.trim() ? 0 : item.raw.trim().length + 1;
     weights.set(item.style, (weights.get(item.style) ?? 0) + weight);
   }
   return [...weights.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? items[0]?.style ?? '';
 }
 
+/**
+ * Rejoin a word the PDF split around a ligature glyph. The face prints "ff" as a
+ * single glyph in its own text run, so a space lands inside the word: "E ff ect",
+ * "fi rst", "Su ff er".
+ */
+function joinSplitLigatures(text: string): string {
+  // Both sides must be spaced apart: a ligature glyph printed inside a word
+  // keeps its neighbour's letters tight to it.
+  return text
+    .replace(/([A-Za-z])\s(ffi|ffl|ff|fi|fl)\s([a-z])/g, '$1$2$3')
+    .replace(/\b(ffi|ffl|ff|fi|fl)\s([a-z])/g, '$1$2');
+}
+
+/**
+ * Collapse a run of letters set one to a space ("E P I L O G U E").
+ *
+ * The spacing of these display lines carries no word boundaries, so the best
+ * available result is one token: the reader then says the word instead of
+ * spelling it. Only runs of five or more single capitals/digits qualify, which
+ * ordinary prose does not contain.
+ */
+function collapseLetterSpacing(text: string): string {
+  return text.replace(/(?:\b[A-Z0-9]\b ){4,}\b[A-Z0-9]\b/g, (run) => run.replace(/ /g, ''));
+}
+
 function cleanLine(line: string): string {
-  return line.replace(/\s+/g, ' ').trim();
+  // A letter-spaced run can lose the space after its punctuation too
+  // ("TO GARY,CHATTING"). Only commas, semicolons and colons are repaired: a
+  // full stop before a capital is also how initials and abbreviations print.
+  return collapseLetterSpacing(joinSplitLigatures(line)
+    .replace(/([,;:])([A-Za-z])/g, '$1 $2')
+    .replace(/\s+/g, ' ')
+    .trim());
 }
 
 function linesOf(text: string): string[] {
@@ -556,6 +632,41 @@ function blocksFromRecords(records: LineRecord[], body: { style: string; size: n
   return blocks;
 }
 
+/** Keys a heading reduces to, with or without the chapter number in front. */
+function headingKeys(title: string | undefined, into: Set<string>): void {
+  if (!title) return;
+  const text = cleanLine(title);
+  for (const candidate of [text, text.replace(/^\s*\d{1,3}[.)]?\s+/, ''), text.replace(/^\s*\d{1,3}\s+/, '')]) {
+    const key = matchKey(candidate);
+    if (key) into.add(key);
+  }
+}
+
+/**
+ * Drop a second printing of a chapter heading from the chapter text.
+ *
+ * These books set the heading in letterspaced capitals, and when the heading
+ * sits above the line the contents map picked, it stays in the chapter before
+ * and is read aloud as "T H R E E D E V E…". It is a duplicate of a title the
+ * reader already has, so it can go.
+ */
+function dropRepeatedHeadings(records: LineRecord[], titles: (string | undefined)[]): LineRecord[] {
+  const keys = new Set<string>();
+  for (const title of titles) headingKeys(title, keys);
+  if (!keys.size) return records;
+  const titleKeys = [...keys];
+  return records.filter((record) => {
+    const candidates = [record.text, record.text.replace(/^\s*\d{1,3}[.)]?\s+/, ''), record.text.replace(/^\s*\d{1,3}\s+/, '')]
+      .map(matchKey)
+      .filter(Boolean);
+    if (candidates.some((candidate) => candidate.length > 90)) return true;
+    // The printed heading is often only the first part of the title (the rest
+    // wraps onto the next line), so a whole-key match is not enough.
+    return !candidates.some((candidate) => titleKeys.some((titleKey) => titleKey === candidate
+      || (candidate.length >= 8 && (titleKey.startsWith(candidate) || candidate.startsWith(titleKey)))));
+  });
+}
+
 function pdfChapterUrl(bookId: string, filename: string, index: number): string {
   return `pdf://${encodeURIComponent(bookId)}/${encodeURIComponent(filename || 'book.pdf')}#chapter-${index + 1}`;
 }
@@ -608,7 +719,11 @@ export async function extractPdfBook(bytes: Uint8Array, filename: string, settin
     for (let index = 0; index < markers.length; index++) {
       const marker = markers[index]!;
       const next = markers[index + 1];
-      const records = sliceMarkerRecords(pages, marker, next);
+      const records = dropRepeatedHeadings(sliceMarkerRecords(pages, marker, next), [
+        markers[index - 1]?.title,
+        marker.title,
+        next?.title,
+      ]);
       const chapterBody = bodyStyleOfRecords(records);
       const effectiveBody = chapterBody.style ? chapterBody : body;
       const blocks = blocksFromRecords(records, effectiveBody, systemStylesOfRecords(records, effectiveBody));

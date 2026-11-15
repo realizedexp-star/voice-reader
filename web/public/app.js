@@ -974,7 +974,7 @@ function isChapterLike(url) {
 // Bump this whenever the importer changes shape (blocks, styling, chapters).
 // Without it, re-importing the same file reused the previous parse from
 // IndexedDB and kept showing the old, broken chapter structure.
-const PDF_PARSER_VERSION = 'pdf-v6-inset-system';
+const PDF_PARSER_VERSION = 'pdf-v8-space-glyphs';
 
 function pdfCacheKey(file) {
   return localFingerprint([

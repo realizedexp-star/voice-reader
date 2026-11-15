@@ -3,7 +3,7 @@
 // Bump this whenever a shell asset changes: the fetch handler is cache-first,
 // so without a new name returning visitors keep running the previous app.js
 // for one load after a deploy.
-const CACHE_NAME = 'voice-reader-shell-v10';
+const CACHE_NAME = 'voice-reader-shell-v12';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {

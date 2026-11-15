@@ -335,6 +335,92 @@ test('PDF import maps chapters from a contents list that starts at zero', async 
   assert.deepEqual(result.chapters.map((chapter) => chapter.title), titles.map((title, index) => `${index}. ${printed(title)}`));
 });
 
+// A run of letters printed one glyph at a time, the way a book sets its
+// chapter-opening lead-in, with a wide jump standing in for each word space.
+function letterspaced(text, x, y, wordGap = 20) {
+  // Advance by each glyph's own width plus a fraction of a point, which is what
+  // a letter-spaced run does: the letters stay tight, only the word gaps open up.
+  const advances = { I: 3.3, J: 6, M: 10, W: 9.3, m: 9.3, w: 8.7, i: 2.7, l: 2.7, j: 2.7, f: 3.3, t: 3.3, r: 4 };
+  const drawn = [];
+  let cursor = x;
+  for (const character of text) {
+    if (character === ' ') { cursor += wordGap; continue; }
+    drawn.push({ x: cursor, y, text: character });
+    cursor += (advances[character] ?? 6.6) + 0.6;
+  }
+  return drawn;
+}
+
+test('PDF import joins a letter-spaced lead-in back into words', async () => {
+  // Regression: the lead-in was read one letter at a time ("T H E S T O R M"),
+  // so the speech engine spelled it out.
+  const result = await extractPdfChapter(positionedPdf([
+    { x: 72, y: 730, text: 'Chapter One' },
+    ...letterspaced('THE STORM KINGDOM WAS EMPTY', 72, 700),
+    { x: 72, y: 676, text: 'Jason walked the empty streets of the storm kingdom and found nobody at all.' },
+    { x: 72, y: 658, text: 'He kept walking until the sun went down and the wind picked up again.' },
+  ]), 'letterspaced.pdf', defaultSettings);
+  const text = result.chapters[0].blocks.map((block) => block.text).join(' ');
+  assert.match(text, /THE STORM KINGDOM WAS EMPTY/);
+  assert.doesNotMatch(text, /T H E/);
+});
+
+test('PDF import drops a repeated letter-spaced chapter heading from the text', async () => {
+  // The heading is printed in letterspaced capitals above the line the contents
+  // map picks, so it stayed in the previous chapter and was read out as letters.
+  const result = await extractPdfChapter(positionedPdf([
+    { x: 72, y: 730, text: 'Chapter One' },
+    { x: 72, y: 700, text: 'Jason walked into the workshop and looked around at the benches.' },
+    { x: 72, y: 682, text: 'Every tool was hung on its hook, and nothing was out of place at all.' },
+    // The real heading is one text item that carries its own inner spacing, and
+    // it is often only the first part of the title the contents list holds.
+    { x: 72, y: 640, text: '1 C H A P T E R O' },
+  ]), 'repeat-heading.pdf', defaultSettings);
+  const text = result.chapters[0].blocks.map((block) => block.text).join(' ');
+  assert.doesNotMatch(text, /C H A P T E R/);
+  assert.match(text, /Jason walked into the workshop/);
+});
+
+test('PDF import collapses a letter-spaced line that is not a chapter heading', async () => {
+  const result = await extractPdfChapter(onePagePdf([
+    'Chapter One',
+    'The author lives in Australia and writes books about monsters and magic.',
+    'A B O U T T H E A U T H O R',
+  ]), 'spaced-line.pdf', defaultSettings);
+  const text = result.chapters[0].blocks.map((block) => block.text).join(' ');
+  assert.doesNotMatch(text, /A B O U T/);
+  assert.match(text, /ABOUTTHEAUTHOR/);
+});
+
+test('PDF import uses the printed space glyphs as the word separator', async () => {
+  // The two pieces sit tight enough that the distance rule alone would glue them;
+  // the space glyph the book prints between them is what separates the words.
+  const result = await extractPdfChapter(positionedPdf([
+    { x: 72, y: 730, text: 'Chapter One' },
+    { x: 72, y: 700, text: 'BY' },
+    { x: 91, y: 700, text: ' ' },
+    { x: 102.4, y: 700, text: 'A' },
+    { x: 72, y: 682, text: 'Jason walked into the workshop and looked around at the benches.' },
+    { x: 72, y: 664, text: 'Every tool was hung on its hook, and nothing was out of place at all.' },
+  ]), 'space-glyph.pdf', defaultSettings);
+  const text = result.chapters[0].blocks.map((block) => block.text).join(' ');
+  assert.match(text, /BY A/);
+  assert.doesNotMatch(text, /BYA/);
+});
+
+test('PDF import rejoins words split around a ligature glyph', async () => {
+  // The face prints "ff" as its own glyph, so a space landed inside the word and
+  // the reader said "E ff ect".
+  const result = await extractPdfChapter(onePagePdf([
+    'Chapter One',
+    'E ff ect: Breathe water and ignore the e ff ects of high pressure.',
+    'The fi nished stonework was cool under his hand as he walked along the wall.',
+  ]), 'ligatures.pdf', defaultSettings);
+  const text = result.chapters[0].blocks.map((block) => block.text).join(' ');
+  assert.match(text, /Effect: Breathe water and ignore the effects of high pressure\./);
+  assert.match(text, /finished stonework/);
+});
+
 test('PDF import does not start a chapter at a sentence beginning "introduction,"', async () => {
   // Book twelve's only chapter was named after a prose line that happened to
   // open with the word "introduction".
