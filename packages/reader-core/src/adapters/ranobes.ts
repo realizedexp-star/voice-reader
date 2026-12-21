@@ -1,18 +1,24 @@
 /**
  * Ranobes adapter (ranobes.net).
  *
- * Page structure (from WebToEpub's RanobesNetParser and the site's own links):
- *  - story page:    /novels/{id}-{slug}.html  (title h1.title, author span[itemprop=creator] a)
- *  - chapter list:  /chapters/{id}/  with the ordered list in a `window.__DATA__ = {...}`
- *                   script ({ chapters: [{ title, link }], pages_count }) — older
- *                   themes also render the links as plain anchors
+ * Page structure (from the site's own links and HTML):
+ *  - story page:    /novels/{id}-{slug}.html  (title, author span[itemprop=creator])
+ *  - chapter list:  /chapters/{id}/  with the rows in
+ *                   <script type="application/json" id="chapters-data"> (older pages:
+ *                   `window.__DATA__ = {...}` or plain anchors). It prints only the
+ *                   newest chapters, newest first, and count_all holds the total.
+ *                   robots.txt disallows the page-number listing pages, so the reader never
+ *                   fetches later listing pages. Reading forward uses each
+ *                   chapter's "Next" link; the list offers the newest chapters
+ *                   and a "first" entry that redirects to chapter 1.
  *  - chapter page:  /{slug}-v{rev}-{novelId}/{chapterId}.html
+ *  - first chapter: /chapters/{id}/first redirects to chapter 1
  *  - chapter body:  <div id="arrticle"> with <p> paragraphs
- *  - chapter title: <h1 class="title">
- *  - navigation:    "Back" / "Chapters list" / "Next" links
+ *  - chapter title: <h1 class="title">; the story link sits in a nested div
+ *  - navigation:    "Back" / "Chapters list" / "Next" (rel=next) links
  *  - multi-page chapters add ",2", ",3" ... to the chapter id
  *
- * The site sits behind a Cloudflare browser check. Plain requests get the
+ * The site sits behind a Cloudflare browser check. Plain requests can get the
  * challenge page; the server's browser fallback (or the user's own cookie and
  * User-Agent in Settings → Site access) is what gets the real page.
  */
@@ -57,8 +63,40 @@ interface ChapterRow {
   link: string;
 }
 
-/** Read the chapter rows and page count from the `window.__DATA__` script. */
-function readData(html: string): { chapters: ChapterRow[]; pagesCount: number } | null {
+interface StoryData {
+  chapters: ChapterRow[];
+  totalChapters: number | null;
+  title: string | null;
+}
+
+function parseData(parsed: unknown): StoryData | null {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const obj = parsed as { chapters?: unknown; count_all?: unknown; book_title?: unknown };
+  if (!Array.isArray(obj.chapters)) return null;
+  const chapters = obj.chapters
+    .filter((c): c is { title: string; link: string } =>
+      !!c && typeof c === 'object' && typeof (c as ChapterRow).link === 'string' && typeof (c as ChapterRow).title === 'string')
+    .map((c) => ({ title: String(c.title), link: String(c.link) }));
+  const total = Number(obj.count_all ?? 0);
+  const title = typeof obj.book_title === 'string' ? stripTags(obj.book_title) : '';
+  return {
+    chapters,
+    totalChapters: Number.isFinite(total) && total > 0 ? total : null,
+    title: title || null,
+  };
+}
+
+/** Read the chapter rows from the `chapters-data` JSON script or `window.__DATA__`. */
+function readData(html: string): StoryData | null {
+  const tag = /<script[^>]*\bid=["']chapters-data["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
+  if (tag) {
+    try {
+      const parsed = parseData(JSON.parse(tag[1]!.trim()));
+      if (parsed) return parsed;
+    } catch {
+      /* fall through to the older inline form */
+    }
+  }
   const marker = 'window.__DATA__';
   const at = html.indexOf(marker);
   if (at < 0) return null;
@@ -87,15 +125,7 @@ function readData(html: string): { chapters: ChapterRow[]; pagesCount: number } 
       depth--;
       if (depth === 0) {
         try {
-          const parsed = JSON.parse(html.slice(start, i + 1)) as {
-            chapters?: { title?: unknown; link?: unknown }[];
-            pages_count?: unknown;
-          };
-          const chapters = (parsed.chapters ?? [])
-            .filter((c) => typeof c.link === 'string' && typeof c.title === 'string')
-            .map((c) => ({ title: String(c.title), link: String(c.link) }));
-          const pagesCount = Number(parsed.pages_count ?? 0);
-          return { chapters, pagesCount: Number.isFinite(pagesCount) ? pagesCount : 0 };
+          return parseData(JSON.parse(html.slice(start, i + 1)));
         } catch {
           return null;
         }
@@ -194,35 +224,37 @@ export class RanobesAdapter implements SiteAdapter {
     return this.chapterListUrl(url);
   }
 
-  /** The chapters page for a story, chapters, or chapter URL; keeps a page number. */
+  /** The chapters page for a story, chapters, or chapter URL. Later pages are
+   *  robots-disallowed, so a page number is dropped and page one is used. */
   chapterListUrl(url: string): string {
-    const page = /^\/chapters\/\d+\/page\/(\d+)/.exec(parseUrl(url).pathname)?.[1];
     const novelId = parseUrl(url).novelId;
     if (!novelId) return url.replace(/\/+$/, '');
-    return `https://${HOST}/chapters/${novelId}/${page ? `page/${page}/` : ''}`;
+    return `https://${HOST}/chapters/${novelId}/`;
   }
 
-  extractStory(html: string, url: string, opts: { page?: number } = {}): StoryInfo {
+  extractStory(html: string, url: string): StoryInfo {
     const listingUrl = this.chapterListUrl(url);
     const parts = parseUrl(listingUrl);
     const data = readData(html);
-    let rows = data?.chapters ?? readAnchorRows(html, parts.novelId);
-    let pagesCount = data?.pagesCount ?? 0;
-    if (!pagesCount && rows.length) {
-      // Older markup keeps the numeric pager as links to ?page=N or page/N.
-      const max = Math.max(0, ...[...html.matchAll(/\/(?:chapters\/\d+)\/page\/(\d+)\//g)].map((m) => Number(m[1])));
-      pagesCount = max;
-    }
+    const rows = data?.chapters ?? readAnchorRows(html, parts.novelId);
     const chapters = toChapterItems(rows);
-    const pageMatch = /\/page\/(\d+)/.exec(parts.pathname);
-    const page = opts.page ?? (pageMatch ? Number(pageMatch[1]) : 1);
-    const hasMore = pagesCount > page;
-    const base = `https://${HOST}/chapters/${parts.novelId}/`;
+    // Only the newest chapters are listed, and robots.txt disallows the later
+    // listing pages. Offer the first chapter as a redirect entry so reading can
+    // start at chapter 1 and continue through each chapter's "Next" link.
+    if (parts.novelId && chapters[0]?.number !== 1) {
+      chapters.unshift({
+        url: `https://${HOST}/chapters/${parts.novelId}/first`,
+        label: 'Start from Chapter 1',
+        title: 'Chapter 1',
+        number: 1,
+      });
+    }
 
     const titleTag = /<title>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? '';
     const title =
+      data?.title ||
       stripTags(titleTag)
-        .replace(/\s*\|\s*Chapters\s*-\s*RANOBES.*$/i, '')
+        .replace(/\s*\|\s*Chapters\b.*$/i, '')
         .replace(/\s*[-|]\s*RANOBES.*$/i, '')
         .trim() || null;
     const author = stripTags(/<span[^>]*itemprop=["']creator["'][^>]*>([\s\S]*?)<\/span>/i.exec(html)?.[1] ?? '') || null;
@@ -233,10 +265,10 @@ export class RanobesAdapter implements SiteAdapter {
       title: title || null,
       author,
       chapters,
-      totalChapters: pagesCount && parts.novelId ? null : chapters.length,
-      page: Number.isFinite(page) ? page : 1,
-      hasMore,
-      nextPageUrl: hasMore ? `${base}page/${page + 1}/` : null,
+      totalChapters: data?.totalChapters ?? chapters.length,
+      page: 1,
+      hasMore: false,
+      nextPageUrl: null,
     };
   }
 
@@ -262,10 +294,12 @@ export class RanobesAdapter implements SiteAdapter {
     const h1 = /<h1[^>]*class="[^"]*title[^"]*"[^>]*>([\s\S]*?)<\/h1>/i.exec(html)?.[1]
       ?? /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html)?.[1]
       ?? '';
+    // The h1 holds the title, then a hidden separator and the story link (div).
+    const h1Title = stripTags(h1.replace(/<div[\s\S]*$/i, '').replace(/<span[^>]*hidden[^>]*>[\s\S]*$/i, '')).replace(/\s*[|\-]\s*$/, '');
     const metaTitle = /<meta[^>]*property="og:title"[^>]*content="([^"]*)"/i.exec(html)?.[1];
     const titleTag = /<title>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? '';
     const title =
-      stripTags(h1) ||
+      h1Title ||
       stripTags(metaTitle ?? '') ||
       stripTags(titleTag).replace(/\s*\|\s*RANOBES.*$/i, '').trim();
 

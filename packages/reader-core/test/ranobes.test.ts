@@ -7,24 +7,37 @@ const STORY_URL = 'https://ranobes.net/novels/1205249-shadow-slave-v741610.html'
 const LIST_URL = 'https://ranobes.net/chapters/1205249/';
 const CHAPTER_URL = 'https://ranobes.net/shadow-slave-v741610-1205249/2168439.html';
 
-test('ranobes: chapter list from the chapters page data', () => {
+test('ranobes: chapter list from the chapters-data JSON script', () => {
+  const adapter = new RanobesAdapter();
+  const html = readFixture('ranobes-chapters-data.html');
+  const story = adapter.extractStory(html, 'https://ranobes.net/novels/1207277-tearing-up-my-cannon-fodder-script.html');
+
+  assert.equal(story.site, 'ranobes');
+  assert.equal(story.title, 'Tearing Up My Cannon Fodder Script');
+  assert.equal(story.url, 'https://ranobes.net/chapters/1207277/');
+  assert.equal(story.totalChapters, 724);
+  assert.equal(story.hasMore, false, 'later listing pages are robots-disallowed');
+  assert.equal(story.nextPageUrl, null);
+  // Only the newest chapters are listed; the first entry redirects to chapter 1.
+  assert.deepEqual(story.chapters.map((c) => c.number), [1, 699, 700, 701]);
+  assert.equal(story.chapters[0]!.url, 'https://ranobes.net/chapters/1207277/first');
+  assert.equal(story.chapters[0]!.label, 'Start from Chapter 1');
+  assert.equal(story.chapters[1]!.url, 'https://ranobes.net/tearing-up-my-cannon-fodder-script-1207277/3456847.html');
+});
+
+test('ranobes: chapter list from the older window.__DATA__ object', () => {
   const adapter = new RanobesAdapter();
   const html = readFixture('ranobes-story.html');
   const story = adapter.extractStory(html, STORY_URL);
 
-  assert.equal(story.site, 'ranobes');
   assert.equal(story.title, 'Shadow Slave');
   assert.equal(story.url, LIST_URL);
   assert.deepEqual(story.chapters.map((c) => c.number), [1, 2, 3], 'oldest first');
   assert.equal(story.chapters[0]!.url, 'https://ranobes.net/shadow-slave-v741610-1205249/1806169.html');
   assert.equal(story.chapters[0]!.label, 'Chapter 1');
   assert.equal(story.chapters[0]!.title, 'Chapter 1: Nightmare Begins');
-  assert.equal(story.hasMore, true);
-  assert.equal(story.nextPageUrl, 'https://ranobes.net/chapters/1205249/page/2/');
-
-  const page2 = adapter.extractStory(html, 'https://ranobes.net/chapters/1205249/page/2/', { page: 2 });
-  assert.equal(page2.hasMore, false);
-  assert.equal(page2.nextPageUrl, null);
+  assert.equal(story.hasMore, false);
+  assert.equal(story.nextPageUrl, null);
 });
 
 test('ranobes: chapter list falls back to the anchors on the page', () => {
@@ -32,7 +45,7 @@ test('ranobes: chapter list falls back to the anchors on the page', () => {
   const html = readFixture('ranobes-story.html').replace(/<script>[\s\S]*?<\/script>/, '');
   const story = adapter.extractStory(html, LIST_URL);
   assert.deepEqual(story.chapters.map((c) => c.number), [1, 2, 3]);
-  assert.equal(story.hasMore, true);
+  assert.equal(story.hasMore, false);
 });
 
 test('ranobes: URL handling', () => {
@@ -46,9 +59,12 @@ test('ranobes: URL handling', () => {
   assert.ok(adapter.isChapterUrl(CHAPTER_URL.replace('.html', ',2.html')));
   assert.ok(!adapter.isChapterUrl(LIST_URL));
   assert.equal(adapter.chapterListUrl(CHAPTER_URL), LIST_URL);
+  assert.equal(adapter.chapterListUrl('https://ranobes.net/chapters/1205249/first'), LIST_URL);
+  assert.equal(adapter.chapterListUrl('https://ranobes.net/chapters/1205249/page/2/'), LIST_URL);
   assert.equal(adapter.normalizeChapterUrl(CHAPTER_URL + '?x=1#frag'), CHAPTER_URL);
   assert.equal(adapter.storyKey(CHAPTER_URL), 'ranobes:1205249');
   assert.equal(adapter.storyKey(LIST_URL), 'ranobes:1205249');
+  assert.equal(adapter.storyKey('https://ranobes.net/chapters/1205249/first'), 'ranobes:1205249');
 });
 
 test('ranobes: extracts chapter title, body and next link', () => {
