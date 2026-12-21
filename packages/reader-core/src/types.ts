@@ -171,6 +171,9 @@ export interface ReaderSettings {
   /** Optional per-site session cookies, e.g. for early-access chapters the
    *  user is already entitled to see. Never logged, never sent to us. */
   siteCookies: Record<string, string>;
+  /** Browser User-Agent to send with that cookie. Cloudflare clearance
+   *  cookies are tied to the User-Agent of the browser that got them. */
+  siteUserAgents: Record<string, string>;
 }
 
 export const defaultSettings: ReaderSettings = {
@@ -189,6 +192,7 @@ export const defaultSettings: ReaderSettings = {
   announceNextChapter: true,
   filters: { includeAuthorNotes: false, includeComments: false },
   siteCookies: {},
+  siteUserAgents: {},
 };
 
 // ---------------------------------------------------------------------------
@@ -325,6 +329,9 @@ export interface SiteAdapter {
   /** Human label for the chapter at a URL ("Chapter 42"), used for the
    *  inter-chapter announcement. Null when undeterminable. */
   chapterLabel(url: string): string | null;
+  /** Stable reading-position key for a story/chapter URL. Sites whose
+   *  chapter URLs do not start with the story path override this. */
+  storyKey?(url: string): string;
   /** Robots policy for this site (parsed & cached by the engine). */
   readonly robotsHost: string;
   /** Default filters for this site. */

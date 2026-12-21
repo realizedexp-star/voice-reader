@@ -408,17 +408,25 @@ test('PDF import uses the printed space glyphs as the word separator', async () 
   assert.doesNotMatch(text, /BYA/);
 });
 
-test('PDF import rejoins words split around a ligature glyph', async () => {
-  // The face prints "ff" as its own glyph, so a space landed inside the word and
-  // the reader said "E ff ect".
-  const result = await extractPdfChapter(onePagePdf([
-    'Chapter One',
-    'E ff ect: Breathe water and ignore the e ff ects of high pressure.',
-    'The fi nished stonework was cool under his hand as he walked along the wall.',
+test('PDF import keeps a ligature glyph run inside its word', async () => {
+  // The face prints "ff" as a single glyph in its own text run. With no space
+  // glyph around it the pieces stay one word ("Effect"), while a printed
+  // hyphenated word like "sci-fi" is left alone.
+  const result = await extractPdfChapter(positionedPdf([
+    { x: 72, y: 730, text: 'Chapter One' },
+    { x: 72, y: 700, text: 'E' },
+    { x: 80, y: 700, text: 'ff' },
+    { x: 87.5, y: 700, text: 'ect' },
+    { x: 200, y: 700, text: ' ' },
+    { x: 211, y: 700, text: 'sci-fi' },
+    { x: 260, y: 700, text: ' ' },
+    { x: 271, y: 700, text: 'blasters' },
+    { x: 72, y: 682, text: 'Jason walked into the workshop and looked around at the benches.' },
+    { x: 72, y: 664, text: 'Every tool was hung on its hook, and nothing was out of place at all.' },
   ]), 'ligatures.pdf', defaultSettings);
   const text = result.chapters[0].blocks.map((block) => block.text).join(' ');
-  assert.match(text, /Effect: Breathe water and ignore the effects of high pressure\./);
-  assert.match(text, /finished stonework/);
+  assert.match(text, /Effect sci-fi blasters/);
+  assert.doesNotMatch(text, /efiblasters|scifiblasters/);
 });
 
 test('PDF import does not start a chapter at a sentence beginning "introduction,"', async () => {

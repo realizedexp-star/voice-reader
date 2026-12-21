@@ -44,6 +44,45 @@ function parseUrl(url: string): UrlParts {
   };
 }
 
+/** Read the full chapter table from the page's `window.chapters = [...]` JSON. */
+function readChapterJson(html: string): { url: string; title: string }[] {
+  const marker = 'window.chapters';
+  const at = html.indexOf(marker);
+  if (at < 0) return [];
+  const eq = html.indexOf('=', at + marker.length);
+  const start = eq < 0 ? -1 : html.indexOf('[', eq);
+  if (start < 0) return [];
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < html.length; i++) {
+    const ch = html[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '[') depth++;
+    else if (ch === ']') {
+      depth--;
+      if (depth === 0) {
+        try {
+          const parsed = JSON.parse(html.slice(start, i + 1)) as { url?: unknown; title?: unknown; order?: unknown }[];
+          return parsed
+            .filter((row) => typeof row.url === 'string' && typeof row.title === 'string')
+            .sort((a, b) => Number(a.order ?? 0) - Number(b.order ?? 0))
+            .map((row) => ({ url: String(row.url), title: String(row.title) }));
+        } catch {
+          return [];
+        }
+      }
+    }
+  }
+  return [];
+}
+
 export class RoyalRoadAdapter implements SiteAdapter {
   readonly id = 'royalroad';
   readonly name = 'Royal Road';
@@ -91,12 +130,8 @@ export class RoyalRoadAdapter implements SiteAdapter {
   extractStory(html: string, url: string): StoryInfo {
     const listingUrl = this.chapterListUrl(url);
     const chapters: ChapterListItem[] = [];
-    const rowRe =
-      /<tr[^>]*data-url="([^"]+)"[^>]*class="chapter-row"[\s\S]*?<td>\s*<a[^>]*href="[^"]*"[^>]*>([\s\S]*?)<\/a>/g;
-    let m: RegExpExecArray | null;
-    while ((m = rowRe.exec(html))) {
-      const href = m[1]!;
-      let title = normalizeWhitespace(decodeEntities((m[2] ?? '').replace(/<[^>]+>/g, ' ')));
+    const addChapter = (href: string, rawTitle: string) => {
+      let title = normalizeWhitespace(decodeEntities(rawTitle.replace(/<[^>]+>/g, ' ')));
       // "1. Beautiful Little Weapon" -> number 1, title without the numeral
       const numMatch = /^(\d+)\.?\s*/.exec(title);
       const number = numMatch ? Number(numMatch[1]) : null;
@@ -108,6 +143,33 @@ export class RoyalRoadAdapter implements SiteAdapter {
         title,
         number,
       });
+    };
+    const seen = new Set<string>();
+    const push = (href: string | undefined, rawTitle: string) => {
+      if (!href || seen.has(href)) return;
+      seen.add(href);
+      addChapter(href, rawTitle);
+    };
+    // The page ships its full chapter table as JSON; the visible table only
+    // shows the first 20 rows and the rest is paged by script.
+    for (const entry of readChapterJson(html)) push(entry.url, entry.title);
+    // Older layouts: <tr class="chapter-row"> rows, with the link in data-url
+    // or in the first anchor depending on whether the page script has run.
+    const rowRe = /<tr[^>]*class="[^"]*chapter-row[^"]*"[^>]*>([\s\S]*?)<\/tr>/g;
+    let m: RegExpExecArray | null;
+    if (!chapters.length) {
+      while ((m = rowRe.exec(html))) {
+        const row = m[1] ?? '';
+        const href = /data-url="([^"]+)"/.exec(row)?.[1]
+          ?? /<a[^>]*href="([^"]*\/chapter\/[^"]+)"/.exec(row)?.[1];
+        const title = /<a[^>]*href="[^"]*"[^>]*>([\s\S]*?)<\/a>/.exec(row)?.[1] ?? '';
+        push(href, title);
+      }
+    }
+    // Fallback for layouts without chapter rows: every chapter anchor in order.
+    if (!chapters.length) {
+      const linkRe = /<a[^>]*href="([^"]*\/fiction\/\d+\/[^"/]+\/chapter\/\d+\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+      while ((m = linkRe.exec(html))) push(m[1], m[2] ?? '');
     }
 
     const totalMatch = /data-chapters="(\d+)"/.exec(html);

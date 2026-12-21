@@ -1,5 +1,13 @@
 import type { FetchOptions, HttpClient, HttpResponse } from './types.js';
 
+/** True when the response is a Cloudflare-style browser check page, not content. */
+export function isBrowserChallenge(status: number, text: string, headers?: Headers): boolean {
+  if (status !== 403 && status !== 503 && status !== 429) return false;
+  if (headers?.get('cf-mitigated') === 'challenge') return true;
+  return /<title>\s*(?:Just a moment\.\.\.|Attention Required!|Checking your browser)/i.test(text)
+    || /\/cdn-cgi\/challenge-platform\//.test(text);
+}
+
 export const DEFAULT_USER_AGENT =
   'VoiceReader/0.1 (+https://example.invalid/voice-reader; personal reading assistant)';
 

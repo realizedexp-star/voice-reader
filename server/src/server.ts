@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import {
   createDefaultAdapters,
   createDefaultRegistry,
+  FetchHttpClient,
   FileCache,
   FileStore,
   ReaderEngine,
@@ -35,6 +36,7 @@ import {
 } from '@voice-reader/core';
 import { AuthStore } from './auth.js';
 import { extractPdfBook } from './pdf.js';
+import { BrowserFallbackHttpClient } from './browser.js';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -79,6 +81,7 @@ function mergeReaderSettings(incoming: Partial<ReaderSettings> = {}): ReaderSett
     voice: englishVoiceOrDefault({ ...defaultSettings.voice, ...(incoming.voice ?? {}) }),
     characterVoices: voices,
     siteCookies: { ...defaultSettings.siteCookies, ...(incoming.siteCookies ?? {}) },
+    siteUserAgents: { ...defaultSettings.siteUserAgents, ...(incoming.siteUserAgents ?? {}) },
     adaptiveReading: incoming.adaptiveReading !== false,
     adaptiveIntensity: Math.max(0, Math.min(1, Number(incoming.adaptiveIntensity ?? defaultSettings.adaptiveIntensity))),
   };
@@ -187,6 +190,7 @@ function mapEngineError(err: unknown): { status: number; code: string; message: 
   if (!(err instanceof Error)) return null;
   const m = err.message;
   if (/robots\.txt/.test(m)) return { status: 403, code: 'robots_disallowed', message: m, retryable: false };
+  if (/browser check/i.test(m)) return { status: 403, code: 'browser_check', message: m, retryable: true };
   if (/requires login|session cookie/i.test(m)) return { status: 401, code: 'login_required', message: m, retryable: false };
   if (/not found \(40[134]\)|Chapter not found|Story not found/.test(m)) return { status: 404, code: 'not_found', message: m, retryable: false };
   if (/Rate limit/.test(m)) return { status: 429, code: 'rate_limited', message: m, retryable: true };
@@ -243,6 +247,7 @@ export class VoiceReaderServer {
   private readonly authAttempts = new Map<string, number[]>();
   private readonly webRoot: string;
   private readonly logger: (msg: string) => void;
+  private browserHttp: HttpClient | null = null;
 
   constructor(private readonly opts: ServerOptions) {
     this.cache = new FileCache(join(opts.dataDir, 'cache'));
@@ -273,10 +278,19 @@ export class VoiceReaderServer {
         'www.royalroad.com': { capacity: 4, refillPerSec: 0.5 },
         'royalroad.com': { capacity: 4, refillPerSec: 0.5 },
         'novelphoenix.com': { capacity: 4, refillPerSec: 0.5 },
+        'ranobes.net': { capacity: 2, refillPerSec: 1 / 8 },
       },
-      http: this.opts.httpClient,
+      http: this.httpClient(),
       logger: this.logger,
     });
+  }
+
+  /** Plain fetch first; the local browser is only used when a site answers
+   *  with a browser check page. Tests inject their own client. */
+  private httpClient(): HttpClient {
+    if (this.opts.httpClient) return this.opts.httpClient;
+    this.browserHttp ??= new BrowserFallbackHttpClient(new FetchHttpClient(), this.logger);
+    return this.browserHttp;
   }
 
   private engineFor(user: string, body: { settings?: Partial<ReaderSettings> } = {}): ReaderEngine {

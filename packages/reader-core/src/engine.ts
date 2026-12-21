@@ -42,7 +42,7 @@ import { TTSRegistry, createDefaultRegistry } from './tts/registry.js';
 import { cacheKey } from './hash.js';
 import { MemoryCache } from './cache.js';
 import { MemoryStore, getJSON, setJSON } from './storage.js';
-import { FetchHttpClient } from './http.js';
+import { FetchHttpClient, isBrowserChallenge } from './http.js';
 import { RateLimiter, type RateLimitConfig } from './ratelimit.js';
 import { getRobots, isPathAllowed, ROBOTS_USER_AGENT } from './robots.js';
 import { processChapter, heuristicToneAnalyzer } from './pipeline/index.js';
@@ -163,6 +163,16 @@ export class ReaderEngine {
   // Chapter loading
   // -------------------------------------------------------------------------
 
+  /** Site cookie and optional matching browser User-Agent for one adapter. */
+  private siteHeaders(adapter: SiteAdapter): Record<string, string> {
+    const headers: Record<string, string> = {};
+    const cookie = this.settings.siteCookies[adapter.id];
+    if (cookie) headers['Cookie'] = cookie;
+    const userAgent = this.settings.siteUserAgents[adapter.id];
+    if (userAgent) headers['User-Agent'] = userAgent;
+    return headers;
+  }
+
   adapterFor(url: string): SiteAdapter {
     const adapter = this.adapters.find(url);
     if (!adapter) {
@@ -204,10 +214,12 @@ export class ReaderEngine {
     if (cached) {
       html = new TextDecoder().decode(cached);
     } else {
-      const headers: Record<string, string> = {};
-      const cookie = this.settings.siteCookies[adapter.id];
-      if (cookie) headers['Cookie'] = cookie;
-      const res = await this.http.fetch({ url: normalized, headers });
+      const res = await this.http.fetch({ url: normalized, headers: this.siteHeaders(adapter) });
+      if (isBrowserChallenge(res.status, res.text, res.headers)) {
+        throw new Error(
+          `${adapter.name} put a browser check in front of this chapter and the check did not pass. Open the page once in your own browser, or add your site cookie and matching browser User-Agent in Settings → Site access.`
+        );
+      }
       if (res.status === 401 || res.status === 403) {
         throw new Error(
           `${adapter.name} requires login for this chapter. Add your own session cookie in Settings → Site access.`
@@ -284,10 +296,12 @@ export class ReaderEngine {
     if (cached) {
       html = new TextDecoder().decode(cached);
     } else {
-      const headers: Record<string, string> = {};
-      const cookie = this.settings.siteCookies[adapter.id];
-      if (cookie) headers['Cookie'] = cookie;
-      const res = await this.http.fetch({ url: listingUrl, headers });
+      const res = await this.http.fetch({ url: listingUrl, headers: this.siteHeaders(adapter) });
+      if (isBrowserChallenge(res.status, res.text, res.headers)) {
+        throw new Error(
+          `${adapter.name} put a browser check in front of this story page and the check did not pass. Open the page once in your own browser, or add your site cookie and matching browser User-Agent in Settings → Site access.`
+        );
+      }
       if (res.status === 401 || res.status === 403) {
         throw new Error(
           `${adapter.name} requires login to view this story's chapters. Add your own session cookie in Settings → Site access.`
@@ -478,6 +492,7 @@ export class ReaderEngine {
 
   storyKeyFor(url: string): string {
     const adapter = this.adapterFor(url);
+    if (adapter.storyKey) return adapter.storyKey(url);
     const u = new URL(adapter.normalizeChapterUrl(url));
     const parts = u.pathname.split('/').filter(Boolean);
     // royalroad: /fiction/{id}/{slug}/chapter/... -> fiction/{id}
@@ -519,12 +534,13 @@ export class ReaderEngine {
         voice: { ...defaultSettings.voice, ...(saved.voice ?? {}) },
         characterVoices: { ...(saved.characterVoices ?? {}) },
         siteCookies: { ...(saved.siteCookies ?? {}) },
+        siteUserAgents: { ...(saved.siteUserAgents ?? {}) },
       };
     }
   }
 
   getSettings(): ReaderSettings {
-    return { ...this.settings, filters: { ...this.settings.filters }, voice: { ...this.settings.voice }, characterVoices: { ...this.settings.characterVoices }, siteCookies: { ...this.settings.siteCookies } };
+    return { ...this.settings, filters: { ...this.settings.filters }, voice: { ...this.settings.voice }, characterVoices: { ...this.settings.characterVoices }, siteCookies: { ...this.settings.siteCookies }, siteUserAgents: { ...this.settings.siteUserAgents } };
   }
 
   async updateSettings(partial: Partial<ReaderSettings>): Promise<ReaderSettings> {
@@ -535,6 +551,7 @@ export class ReaderEngine {
       voice: { ...this.settings.voice, ...(partial.voice ?? {}) },
       characterVoices: { ...this.settings.characterVoices, ...(partial.characterVoices ?? {}) },
       siteCookies: { ...this.settings.siteCookies, ...(partial.siteCookies ?? {}) },
+      siteUserAgents: { ...this.settings.siteUserAgents, ...(partial.siteUserAgents ?? {}) },
     };
     await setJSON(this.store, 'settings', this.settings);
     this.autoNextController?.setSettings(this.getSettings());

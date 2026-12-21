@@ -20,7 +20,11 @@ const MAX_PDF_PAGES = 2000;
 const MAX_EXTRACTED_TEXT = 8 * 1024 * 1024;
 const CHAPTER_NUMBER = '(?:[0-9]+|[ivxlcdm]+|(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?)';
 const CHAPTER_PREFIX = `(?:chapter|ch\\.)\\s+${CHAPTER_NUMBER}`;
-const CHAPTER_HEADING = new RegExp(`^(?:(?:${CHAPTER_PREFIX})(?:(?:\\s*[-:.–—]\\s*.*)|(?:\\s+.+))?|(?:prologue|epilogue|interlude|foreword|preface|introduction)\\b.*|part\\s+${CHAPTER_NUMBER}\\b.*)$`, 'i');
+// A named section must own the whole line, so prose that merely opens with one
+// of these words ("introduction, every fun anecdote, reminded him…") is not a
+// heading. That rule used to live in a second regex applied after this one.
+const NAMED_SECTION = '(?:prologue|epilogue|interlude|foreword|preface|introduction)(?:[\\s:.-]+[A-Za-z0-9’\'’-]+){0,4}';
+const CHAPTER_HEADING = new RegExp(`^(?:(?:${CHAPTER_PREFIX})(?:(?:\\s*[-:.–—]\\s*.*)|(?:\\s+.+))?|${NAMED_SECTION}|part\\s+${CHAPTER_NUMBER}\\b.*)$`, 'i');
 const TOC_HEADING_START = /^(?:table\s+of\s+contents|contents|index)\b/i;
 const FRONT_MATTER = /^(?:copyright|published|all rights reserved|dedication|acknowledg(?:e)?ments|also by|about the author|title page|isbn)\b/i;
 /** Voice key used for lines printed in a different typeface than the prose. */
@@ -232,19 +236,6 @@ function dominantStyle(items: { style: string; raw: string; dropCap?: boolean }[
 }
 
 /**
- * Rejoin a word the PDF split around a ligature glyph. The face prints "ff" as a
- * single glyph in its own text run, so a space lands inside the word: "E ff ect",
- * "fi rst", "Su ff er".
- */
-function joinSplitLigatures(text: string): string {
-  // Both sides must be spaced apart: a ligature glyph printed inside a word
-  // keeps its neighbour's letters tight to it.
-  return text
-    .replace(/([A-Za-z])\s(ffi|ffl|ff|fi|fl)\s([a-z])/g, '$1$2$3')
-    .replace(/\b(ffi|ffl|ff|fi|fl)\s([a-z])/g, '$1$2');
-}
-
-/**
  * Collapse a run of letters set one to a space ("E P I L O G U E").
  *
  * The spacing of these display lines carries no word boundaries, so the best
@@ -260,7 +251,7 @@ function cleanLine(line: string): string {
   // A letter-spaced run can lose the space after its punctuation too
   // ("TO GARY,CHATTING"). Only commas, semicolons and colons are repaired: a
   // full stop before a capital is also how initials and abbreviations print.
-  return collapseLetterSpacing(joinSplitLigatures(line)
+  return collapseLetterSpacing(line
     .replace(/([,;:])([A-Za-z])/g, '$1 $2')
     .replace(/\s+/g, ' ')
     .trim());
@@ -280,31 +271,17 @@ function looksLikeTocPage(text: string): boolean {
   if (TOC_HEADING_START.test(text.trim())) return true;
   const lines = linesOf(text);
   if (lines.length < 4) return false;
+  // Some generated books put the contents heading on the previous page. A
+  // dense run of chapter headings or `1. Title`, `2. Title`, ... entries is
+  // still recognizable as contents without the word "Contents" on the page.
   const headingLines = lines.filter((line) => CHAPTER_HEADING.test(line));
   const numberedEntries = lines.filter((line) => /^\d{1,3}[.)]\s+\S/.test(line));
-  // Only a dot leader ending in a page number marks a contents entry. Matching
-  // any line that merely ends in a number also caught ordinary prose and stat
-  // lines ("Log Entry 476"), which is what a chapter page full of them needs
-  // to not look like a contents page.
-  const leaderLines = lines.filter((line) => /\.{3,}\s*\d+\s*$/.test(line));
-  // Some generated books put the contents heading on the previous page. A
-  // dense run of `1. Title`, `2. Title`, ... entries is still recognizable as
-  // contents even without the word "Contents" on the current page.
-  return headingLines.length >= 3 || numberedEntries.length >= 3 || leaderLines.length >= 3;
+  return headingLines.length >= 3 || numberedEntries.length >= 3;
 }
-
-/** A whole line that is nothing but a named section ("Prologue", "Epilogue Chapter 1"). */
-const NAMED_SECTION = /^(?:prologue|epilogue|interlude|foreword|preface|introduction)(?:[\s:.-]+[A-Za-z0-9’'’-]+){0,4}$/i;
 
 function isChapterHeading(line: string): boolean {
   const text = cleanLine(line);
-  if (!CHAPTER_HEADING.test(text)) return false;
-  // The named-section branch is the loose one, so it has to own the whole line.
-  // A prose sentence that merely opens with one of those words ("introduction,
-  // every fun anecdote, reminded him…") used to become the book's only chapter.
-  if (text.length > 48) return false;
-  if (/^(?:prologue|epilogue|interlude|foreword|preface|introduction)\b/i.test(text) && !NAMED_SECTION.test(text)) return false;
-  return true;
+  return text.length <= 48 && CHAPTER_HEADING.test(text);
 }
 
 function removeLikelyHeadersAndFooters(pages: PageText[]): PageText[] {
@@ -407,19 +384,10 @@ function contentsMarkers(pages: PageText[], entries: ContentsEntry[], lastPageIn
         // Forward"); matching one would start the chapter at the contents list
         // instead of at the chapter, shifting every chapter by one.
         if (/^\d{1,3}[.)]\s/.test(lines[lineIndex]!)) continue;
-        const single = matchKey(lines[lineIndex]!);
         // A long title is often wrapped over two lines.
-        const wrapped = matchKey(`${lines[lineIndex]} ${lines[lineIndex + 1] ?? ''}`);
-        // Chapter openers in this book print the drop-cap initial and the number
-        // as their own items above a letterspaced title, so the line can carry a
-        // stray prefix ("J" + "1" + "A Q U E S T I O N …"). Accept a line that
-        // ends with the entry's words.
-        // Only a short prefix is tolerated (the drop-cap letter and the chapter
-        // number). Allowing any prefix matched "CONTENTS 1. Strange Business"
-        // and started the first chapter at the contents list itself.
-        const matchesEntry = (key: string) =>
-          key === needle || (needle.length > 8 && key.endsWith(needle) && key.length - needle.length <= 3);
-        const endLine = matchesEntry(single) ? lineIndex : matchesEntry(wrapped) ? lineIndex + 1 : -1;
+        const endLine = matchKey(lines[lineIndex]!) === needle
+          ? lineIndex
+          : matchKey(`${lines[lineIndex]} ${lines[lineIndex + 1] ?? ''}`) === needle ? lineIndex + 1 : -1;
         if (endLine < 0) continue;
         const marker: ChapterMarker = { pageIndex, lineIndex: endLine, title: `${entry.number}. ${entry.title}` };
         if (lineIndex <= 1) {
@@ -559,6 +527,11 @@ function systemStylesOfRecords(records: LineRecord[], body: { style: string; siz
   return styles;
 }
 
+/** Text that carries real words, not a bare number or a row of symbols. */
+function hasWords(text: string): boolean {
+  return /[a-z]{2}/.test(text);
+}
+
 /**
  * Books print their game/system interface in a different typeface at body size
  * ("New Quest: …", stat screens, blue boxes). Anything set in another font at a
@@ -568,9 +541,7 @@ function systemStylesOfRecords(records: LineRecord[], body: { style: string; siz
 function recordVoiceHint(record: LineRecord, body: { style: string; size: number }, systemStyles: Set<string>): string | null {
   if (!systemStyles.has(record.style)) return null;
   if (body.size > 0 && (record.size < body.size * 0.85 || record.size > body.size * 1.7)) return null;
-  if (record.text.length < 3) return null;
-  if (!/[a-z]{2}/.test(record.text)) return null;
-  return SYSTEM_VOICE_KEY;
+  return record.text.length >= 3 && hasWords(record.text) ? SYSTEM_VOICE_KEY : null;
 }
 
 /**
@@ -599,7 +570,7 @@ function blocksFromRecords(records: LineRecord[], body: { style: string; size: n
       // prose starts at the margin and indents only its first line. Headings and
       // footnotes are a different size, so they are excluded here.
       const sizeOk = body.size <= 0 || (current.maxSize <= body.size * 1.35 && current.maxSize >= body.size * 0.8);
-      const boxedVoice = current.inset && sizeOk && text.length >= 8 && /[a-z]{2}/.test(text);
+      const boxedVoice = current.inset && sizeOk && text.length >= 8 && hasWords(text);
       const hint = current.hint ?? (boxedVoice ? SYSTEM_VOICE_KEY : null);
       if (hint) block.voiceHint = hint;
       blocks.push(block);
@@ -632,14 +603,10 @@ function blocksFromRecords(records: LineRecord[], body: { style: string; size: n
   return blocks;
 }
 
-/** Keys a heading reduces to, with or without the chapter number in front. */
-function headingKeys(title: string | undefined, into: Set<string>): void {
-  if (!title) return;
-  const text = cleanLine(title);
-  for (const candidate of [text, text.replace(/^\s*\d{1,3}[.)]?\s+/, ''), text.replace(/^\s*\d{1,3}\s+/, '')]) {
-    const key = matchKey(candidate);
-    if (key) into.add(key);
-  }
+/** Keys a heading or a printed line reduces to, with or without a chapter number in front. */
+function headingKeyVariants(text: string): string[] {
+  const cleaned = cleanLine(text).replace(/^\s*\d{1,3}[.)]?\s+/, '');
+  return [...new Set([matchKey(cleanLine(text)), matchKey(cleaned)].filter(Boolean))];
 }
 
 /**
@@ -651,14 +618,10 @@ function headingKeys(title: string | undefined, into: Set<string>): void {
  * reader already has, so it can go.
  */
 function dropRepeatedHeadings(records: LineRecord[], titles: (string | undefined)[]): LineRecord[] {
-  const keys = new Set<string>();
-  for (const title of titles) headingKeys(title, keys);
-  if (!keys.size) return records;
-  const titleKeys = [...keys];
+  const titleKeys = [...new Set(titles.flatMap((title) => (title ? headingKeyVariants(title) : [])))];
+  if (!titleKeys.length) return records;
   return records.filter((record) => {
-    const candidates = [record.text, record.text.replace(/^\s*\d{1,3}[.)]?\s+/, ''), record.text.replace(/^\s*\d{1,3}\s+/, '')]
-      .map(matchKey)
-      .filter(Boolean);
+    const candidates = headingKeyVariants(record.text);
     if (candidates.some((candidate) => candidate.length > 90)) return true;
     // The printed heading is often only the first part of the title (the rest
     // wraps onto the next line), so a whole-key match is not enough.

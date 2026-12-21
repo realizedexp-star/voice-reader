@@ -1,5 +1,6 @@
 import type { SiteAdapter } from '../types.js';
 import { NovelPhoenixAdapter } from './novelphoenix.js';
+import { RanobesAdapter } from './ranobes.js';
 import { RoyalRoadAdapter } from './royalroad.js';
 
 export class AdapterRegistry {
@@ -21,5 +22,8 @@ export class AdapterRegistry {
 }
 
 export function createDefaultAdapters(): AdapterRegistry {
-  return new AdapterRegistry().register(new RoyalRoadAdapter()).register(new NovelPhoenixAdapter());
+  return new AdapterRegistry()
+    .register(new RoyalRoadAdapter())
+    .register(new NovelPhoenixAdapter())
+    .register(new RanobesAdapter());
 }

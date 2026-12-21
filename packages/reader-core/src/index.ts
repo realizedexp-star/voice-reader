@@ -53,6 +53,7 @@ export { defaultSettings } from './types.js';
 export { AdapterRegistry, createDefaultAdapters } from './adapters/registry.js';
 export { RoyalRoadAdapter } from './adapters/royalroad.js';
 export { NovelPhoenixAdapter } from './adapters/novelphoenix.js';
+export { RanobesAdapter } from './adapters/ranobes.js';
 
 // Pipeline
 export {
@@ -103,7 +104,7 @@ export { FileCache } from './cache-file.js';
 export { MemoryStore } from './storage.js';
 export { FileStore } from './storage-file.js';
 export { getJSON, setJSON } from './storage.js';
-export { FetchHttpClient } from './http.js';
+export { FetchHttpClient, isBrowserChallenge } from './http.js';
 export { RateLimiter } from './ratelimit.js';
 export type { RateLimitConfig } from './ratelimit.js';
 export { getRobots, isPathAllowed, parseRobotsTxt, resetRobotsCache } from './robots.js';

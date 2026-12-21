@@ -97,6 +97,7 @@ const DEFAULT_SETTINGS = {
   announceNextChapter: true,
   filters: { includeAuthorNotes: false, includeComments: false },
   siteCookies: {},
+  siteUserAgents: {},
 };
 
 // ---------------------------------------------------------------------------
@@ -623,6 +624,7 @@ function mergeSettings(s) {
     filters: { ...base.filters, ...(src.filters || {}) },
     characterVoices: { ...(src.characterVoices || {}) },
     siteCookies: { ...((src.siteCookies || {})) },
+    siteUserAgents: { ...(src.siteUserAgents || {}) },
   };
   if (!/^en(?:-|$)/i.test(out.voice.languageCode || '')) out.voice = { ...base.voice };
   out.characterVoices = Object.fromEntries(Object.entries(out.characterVoices).filter(([, voice]) => /^en(?:-|$)/i.test(voice?.languageCode || '')));
@@ -784,24 +786,26 @@ function renderHome() {
     <main class="page">
       <section class="hero">
         <h1>Turn web fiction into <em>expressive audiobooks</em></h1>
-        <p>Paste a Royal Road or Novel Phoenix link. Pick a chapter (or two), and listen — questions rise, dialogue shifts, whispers trail off.</p>
+        <p>Paste a Royal Road, Novel Phoenix or Ranobes link. Pick a chapter (or two), and listen — questions rise, dialogue shifts, whispers trail off.</p>
       </section>
       <div class="card url-card">
         <div class="source-tabs" role="tablist" aria-label="Choose a source">
           <button class="source-tab ${state.sourceMode === 'royalroad' ? 'active' : ''}" data-source-mode="royalroad" role="tab" aria-selected="${state.sourceMode === 'royalroad'}">📘 Royal Road</button>
           <button class="source-tab ${state.sourceMode === 'novelphoenix' ? 'active' : ''}" data-source-mode="novelphoenix" role="tab" aria-selected="${state.sourceMode === 'novelphoenix'}">📗 Novel Phoenix</button>
+          <button class="source-tab ${state.sourceMode === 'ranobes' ? 'active' : ''}" data-source-mode="ranobes" role="tab" aria-selected="${state.sourceMode === 'ranobes'}">📕 Ranobes</button>
           <button class="source-tab ${state.sourceMode === 'pdf' ? 'active' : ''}" data-source-mode="pdf" role="tab" aria-selected="${state.sourceMode === 'pdf'}">📄 Upload PDF</button>
         </div>
         ${state.sourceMode !== 'pdf' ? `
           <div class="url-row">
             <input id="url-input" type="text" spellcheck="false"
-                   placeholder="${state.sourceMode === 'royalroad' ? 'https://www.royalroad.com/fiction/…' : 'https://novelphoenix.com/novel/…'}"
+                   placeholder="${state.sourceMode === 'royalroad' ? 'https://www.royalroad.com/fiction/…' : state.sourceMode === 'ranobes' ? 'https://ranobes.net/novels/…' : 'https://novelphoenix.com/novel/…'}"
                    value="${esc(state.storyUrl || '')}" />
             <button class="btn btn-primary" id="btn-find">Find chapters</button>
           </div>
           <div class="samples">
             ${state.sourceMode === 'royalroad' ? '<button class="sample-chip" data-url="https://www.royalroad.com/fiction/106438/magical-girl-mechanical-heart">Royal Road · Magical Girl Mechanical Heart</button>' : ''}
             ${state.sourceMode === 'novelphoenix' ? '<button class="sample-chip" data-url="https://novelphoenix.com/novel/absolute-regression">Novel Phoenix · Absolute Regression</button>' : ''}
+            ${state.sourceMode === 'ranobes' ? '<button class="sample-chip" data-url="https://ranobes.net/novels/1205249-shadow-slave-v741610.html">Ranobes · Shadow Slave</button>' : ''}
           </div>` : `
           <div class="pdf-upload-panel">
             <label class="upload-drop" for="pdf-input">
@@ -934,7 +938,7 @@ async function forgetSavedBooks() {
 
 async function findStory(url) {
   if (!url) {
-    reportError('story link', new ApiError(400, 'missing_url', 'Paste a Royal Road or Novel Phoenix link first.'));
+    reportError('story link', new ApiError(400, 'missing_url', 'Paste a Royal Road, Novel Phoenix or Ranobes link first.'));
     return;
   }
   if (!/^https?:\/\//i.test(url)) {
@@ -968,13 +972,13 @@ async function findStory(url) {
 }
 
 function isChapterLike(url) {
-  return /\/chapter\/\d+/.test(url) || /\/chapter-\d+/.test(url);
+  return /\/chapter\/\d+/.test(url) || /\/chapter-\d+/.test(url) || /\/[^/]+\/\d+(?:,\d+)?\.html$/.test(url);
 }
 
 // Bump this whenever the importer changes shape (blocks, styling, chapters).
 // Without it, re-importing the same file reused the previous parse from
 // IndexedDB and kept showing the old, broken chapter structure.
-const PDF_PARSER_VERSION = 'pdf-v8-space-glyphs';
+const PDF_PARSER_VERSION = 'pdf-v9-compact';
 
 function pdfCacheKey(file) {
   return localFingerprint([
@@ -1076,6 +1080,10 @@ function storyKeyFor(url) {
       const m = /\/novel\/([^/]+)/.exec(u.pathname);
       return m ? `novelphoenix:novel/${m[1]}` : `novelphoenix:${u.hostname}`;
     }
+    if (u.hostname.includes('ranobes')) {
+      const m = /^\/chapters\/(\d+)/.exec(u.pathname) || /^\/novels\/(\d+)-/.exec(u.pathname) || /^\/(?:[^/]+-)?(\d+)\/\d+(?:,\d+)?\.html$/.exec(u.pathname);
+      return m ? `ranobes:${m[1]}` : `ranobes:${u.hostname}`;
+    }
     return u.hostname;
   } catch {
     return url;
@@ -1131,7 +1139,7 @@ function renderStoryArea(area) {
           <h2>${esc(story.title || 'Story')}</h2>
           ${story.author ? `<div class="sub">by ${esc(story.author)}</div>` : ''}
           <div class="story-badges">
-            <span class="badge green">${story.site === 'royalroad' ? 'Royal Road' : story.site === 'novelphoenix' ? 'Novel Phoenix' : 'Uploaded PDF'}</span>
+            <span class="badge green">${story.site === 'royalroad' ? 'Royal Road' : story.site === 'novelphoenix' ? 'Novel Phoenix' : story.site === 'ranobes' ? 'Ranobes' : story.site === 'pdf' ? 'Uploaded PDF' : esc(story.site || 'Story')}</span>
             <span class="badge">${story.totalChapters != null ? story.totalChapters + ' chapters' : story.chapters.length + ' chapters shown'}</span>
             ${resumed ? `<span class="badge green">● resumed</span>` : ''}
           </div>
@@ -2543,10 +2551,22 @@ function buildSettingsBody(body) {
         <input type="text" id="cookie-rr" placeholder="session=…" value="${esc(tts.siteCookies.royalroad || '')}" spellcheck="false">
       </div>
       <div class="field">
+        <label for="ua-rr">Royal Road browser User-Agent</label>
+        <input type="text" id="ua-rr" placeholder="Mozilla/5.0 … (the User-Agent of that same browser)" value="${esc(tts.siteUserAgents.royalroad || '')}" spellcheck="false">
+      </div>
+      <div class="field">
         <label for="cookie-nf">Novel Phoenix session cookie</label>
         <input type="text" id="cookie-nf" placeholder="PHPSESSID=…" value="${esc(tts.siteCookies.novelphoenix || '')}" spellcheck="false">
       </div>
-      <p class="hint">We never bypass paywalls, CAPTCHAs, or logins — only content your cookie already unlocks.</p>
+      <div class="field">
+        <label for="cookie-rn">Ranobes session cookie</label>
+        <input type="text" id="cookie-rn" placeholder="cf_clearance=…; session=…" value="${esc(tts.siteCookies.ranobes || '')}" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="ua-rn">Ranobes browser User-Agent</label>
+        <input type="text" id="ua-rn" placeholder="Mozilla/5.0 … (the User-Agent of that same browser)" value="${esc(tts.siteUserAgents.ranobes || '')}" spellcheck="false">
+      </div>
+      <p class="hint">Royal Road and Ranobes put a browser check in front of their pages. When this computer has Chrome or Edge, the server opens the page there once to clear the check. A cf_clearance cookie from your own browser only works together with that browser's User-Agent. We never bypass paywalls, CAPTCHAs, or logins — only content your cookie already unlocks.</p>
     </div>
   `;
 
@@ -2688,10 +2708,15 @@ function buildSettingsBody(body) {
   wireToggle(body, 'set-announce', (v) => { tts.announceNextChapter = v; });
   wireToggle(body, 'set-notes', (v) => { tts.filters.includeAuthorNotes = v; });
 
-  const cookieRr = $('#cookie-rr', body);
-  const cookieNf = $('#cookie-nf', body);
-  if (cookieRr) cookieRr.addEventListener('input', () => { tts.siteCookies.royalroad = cookieRr.value.trim(); });
-  if (cookieNf) cookieNf.addEventListener('input', () => { tts.siteCookies.novelphoenix = cookieNf.value.trim(); });
+  const wireSiteField = (id, apply) => {
+    const input = $('#' + id, body);
+    if (input) input.addEventListener('input', () => apply(input.value.trim()));
+  };
+  wireSiteField('cookie-rr', (v) => { tts.siteCookies.royalroad = v; });
+  wireSiteField('ua-rr', (v) => { tts.siteUserAgents.royalroad = v; });
+  wireSiteField('cookie-nf', (v) => { tts.siteCookies.novelphoenix = v; });
+  wireSiteField('cookie-rn', (v) => { tts.siteCookies.ranobes = v; });
+  wireSiteField('ua-rn', (v) => { tts.siteUserAgents.ranobes = v; });
 }
 
 function wireSlider(root, id, apply) {
