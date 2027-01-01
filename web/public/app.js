@@ -408,6 +408,7 @@ function cookieSiteForUrl(url) {
   try {
     const h = new URL(url).hostname.toLowerCase();
     if (h.includes('royalroad')) return 'royalroad';
+    if (h.includes('novelphoenix')) return 'novelphoenix';
     if (h.includes('ranobes')) return 'ranobes';
   } catch {
     // not a URL we can parse
@@ -418,9 +419,9 @@ function cookieSiteForUrl(url) {
 // Step-by-step help shown when Royal Road or Ranobes blocks a page with a
 // browser check or asks for a login. Values must come from the same browser.
 function siteAccessTutorial(site) {
-  const label = site === 'royalroad' ? 'Royal Road' : site === 'ranobes' ? 'Ranobes' : 'the site';
-  const cookieField = site === 'royalroad' ? 'Royal Road session cookie' : 'Ranobes session cookie';
-  const uaField = site === 'royalroad' ? 'Royal Road browser User-Agent' : 'Ranobes browser User-Agent';
+  const label = site === 'royalroad' ? 'Royal Road' : site === 'novelphoenix' ? 'Novel Phoenix' : site === 'ranobes' ? 'Ranobes' : 'the site';
+  const cookieField = site === 'royalroad' ? 'Royal Road session cookie' : site === 'novelphoenix' ? 'Novel Phoenix session cookie' : 'Ranobes session cookie';
+  const uaField = site === 'royalroad' ? 'Royal Road browser User-Agent' : site === 'novelphoenix' ? 'Novel Phoenix browser User-Agent' : 'Ranobes browser User-Agent';
   return `<details class="site-help">
     <summary>How to get your cookie and User-Agent for ${label}</summary>
     <ol>
@@ -2598,6 +2599,10 @@ function buildSettingsBody(body) {
         <input type="text" id="cookie-nf" placeholder="PHPSESSID=…" value="${esc(tts.siteCookies.novelphoenix || '')}" spellcheck="false">
       </div>
       <div class="field">
+        <label for="ua-nf">Novel Phoenix browser User-Agent</label>
+        <input type="text" id="ua-nf" placeholder="Mozilla/5.0 … (the User-Agent of that same browser)" value="${esc(tts.siteUserAgents.novelphoenix || '')}" spellcheck="false">
+      </div>
+      <div class="field">
         <label for="cookie-rn">Ranobes session cookie</label>
         <input type="text" id="cookie-rn" placeholder="cf_clearance=…; session=…" value="${esc(tts.siteCookies.ranobes || '')}" spellcheck="false">
       </div>
@@ -2607,6 +2612,7 @@ function buildSettingsBody(body) {
       </div>
       <p class="hint">Royal Road and Ranobes put a browser check in front of their pages. When this computer has Chrome or Edge, the server opens the page there once to clear the check. A cf_clearance cookie from your own browser only works together with that browser's User-Agent. We never bypass paywalls, CAPTCHAs, or logins — only content your cookie already unlocks.</p>
       ${siteAccessTutorial('royalroad')}
+      ${siteAccessTutorial('novelphoenix')}
       ${siteAccessTutorial('ranobes')}
     </div>
   `;
@@ -2756,6 +2762,7 @@ function buildSettingsBody(body) {
   wireSiteField('cookie-rr', (v) => { tts.siteCookies.royalroad = v; });
   wireSiteField('ua-rr', (v) => { tts.siteUserAgents.royalroad = v; });
   wireSiteField('cookie-nf', (v) => { tts.siteCookies.novelphoenix = v; });
+  wireSiteField('ua-nf', (v) => { tts.siteUserAgents.novelphoenix = v; });
   wireSiteField('cookie-rn', (v) => { tts.siteCookies.ranobes = v; });
   wireSiteField('ua-rn', (v) => { tts.siteUserAgents.ranobes = v; });
 }

@@ -194,6 +194,22 @@ function mapEngineError(err: unknown): { status: number; code: string; message: 
   if (/requires login|session cookie/i.test(m)) return { status: 401, code: 'login_required', message: m, retryable: false };
   if (/not found \(40[134]\)|Chapter not found|Story not found/.test(m)) return { status: 404, code: 'not_found', message: m, retryable: false };
   if (/Rate limit/.test(m)) return { status: 429, code: 'rate_limited', message: m, retryable: true };
+  if (/Fetch failed \(429\)/.test(m)) {
+    return {
+      status: 429,
+      code: 'rate_limited',
+      message: 'The site is limiting requests right now. Wait a minute and try again.',
+      retryable: true,
+    };
+  }
+  if (/Fetch failed \(5\d\d\)/.test(m)) {
+    return {
+      status: 502,
+      code: 'site_unavailable',
+      message: 'The site did not answer correctly. Try again in a moment.',
+      retryable: true,
+    };
+  }
   if (/not configured|needs an API key/i.test(m)) return { status: 400, code: 'provider_not_configured', message: m, retryable: false };
   if (/TTS (?:error|failed)|ElevenLabs error|PlayHT error|Google TTS error|Azure TTS error/i.test(m)) {
     const retryable = /(?:429|500|502|503|504|timeout|network)/i.test(m);
