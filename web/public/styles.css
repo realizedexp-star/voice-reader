@@ -1242,3 +1242,11 @@ html::after { opacity: 0.045; }
 .saved-books-head span { color: var(--muted); font-size: 12px; }
 .saved-books .chapter-list { max-height: 300px; overflow-y: auto; }
 .saved-books #btn-forget-books { margin-top: 12px; }
+
+/* Site access: how to copy the cookie and User-Agent (Royal Road, Ranobes) */
+.site-help { margin: 10px 0; font-size: 13.5px; }
+.site-help summary { cursor: pointer; color: var(--accent, #6b6bff); font-weight: 600; }
+.site-help ol { margin: 8px 0 6px 20px; padding: 0; line-height: 1.5; }
+.site-help li { margin: 3px 0; }
+.site-help code { background: rgba(127, 127, 127, 0.15); padding: 1px 4px; border-radius: 4px; }
+.site-help kbd { border: 1px solid rgba(127, 127, 127, 0.4); border-radius: 4px; padding: 0 4px; font-size: 12px; }

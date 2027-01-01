@@ -404,6 +404,43 @@ function reportError(context, err) {
   toast(entry.message, entry.code === 'error' && !entry.retryable ? 'err' : 'warn', `${context} · ${entry.code}`);
 }
 
+function cookieSiteForUrl(url) {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    if (h.includes('royalroad')) return 'royalroad';
+    if (h.includes('ranobes')) return 'ranobes';
+  } catch {
+    // not a URL we can parse
+  }
+  return null;
+}
+
+// Step-by-step help shown when Royal Road or Ranobes blocks a page with a
+// browser check or asks for a login. Values must come from the same browser.
+function siteAccessTutorial(site) {
+  const label = site === 'royalroad' ? 'Royal Road' : site === 'ranobes' ? 'Ranobes' : 'the site';
+  const cookieField = site === 'royalroad' ? 'Royal Road session cookie' : 'Ranobes session cookie';
+  const uaField = site === 'royalroad' ? 'Royal Road browser User-Agent' : 'Ranobes browser User-Agent';
+  return `<details class="site-help">
+    <summary>How to get your cookie and User-Agent for ${label}</summary>
+    <ol>
+      <li>Open ${label} in Chrome or Edge and go to the story or chapter page. If a browser check appears, wait for it to pass.</li>
+      <li>Press <kbd>F12</kbd> to open the developer tools and click the <strong>Network</strong> tab.</li>
+      <li>Reload the page with <kbd>F5</kbd>. Click the first request in the list (the page itself).</li>
+      <li>Open <strong>Headers</strong> and find <strong>Request Headers</strong>. Copy the whole value of <code>Cookie</code> and the whole value of <code>User-Agent</code>.</li>
+      <li>Go to <strong>Settings → Site access</strong>. Paste the cookie into “${cookieField}” and the User-Agent into “${uaField}”. Keep both from the same browser window.</li>
+    </ol>
+    <p class="hint">The cookie expires after some time, and the browser check can come back. If loading fails again, repeat these steps and paste the new values. Never share your cookie with anyone.</p>
+  </details>`;
+}
+
+function accessHelpFor(url, err) {
+  const code = err instanceof ApiError ? err.code : '';
+  if (code !== 'browser_check' && code !== 'login_required') return '';
+  const site = cookieSiteForUrl(url);
+  return site ? siteAccessTutorial(site) : '';
+}
+
 function announce(message) {
   const node = $('#sr-status');
   if (node) node.textContent = message;
@@ -967,6 +1004,7 @@ async function findStory(url) {
       <p><strong>Couldn’t load that story.</strong></p>
       <p class="muted">${esc(err.message)}</p>
       <p class="hint">Only public, robots-allowed pages are fetched. Early-access chapters need your own session cookie in Settings → Site access.</p>
+      ${accessHelpFor(url, err)}
     </div>`;
   }
 }
@@ -1257,6 +1295,7 @@ async function openChapter(url, opts = {}) {
         <p><strong>Couldn’t load that chapter.</strong></p>
         <p class="muted">${esc(err.message)}</p>
         <p class="hint">If it’s an early-access chapter, add your own session cookie under Settings → Site access. We never bypass paywalls or logins.</p>
+        ${accessHelpFor(url, err)}
         <button class="btn btn-ghost" id="btn-back-story">← Back to chapters</button>
       </div>`;
       $('#btn-back-story', holder).addEventListener('click', () => showHome());
@@ -2567,6 +2606,8 @@ function buildSettingsBody(body) {
         <input type="text" id="ua-rn" placeholder="Mozilla/5.0 … (the User-Agent of that same browser)" value="${esc(tts.siteUserAgents.ranobes || '')}" spellcheck="false">
       </div>
       <p class="hint">Royal Road and Ranobes put a browser check in front of their pages. When this computer has Chrome or Edge, the server opens the page there once to clear the check. A cf_clearance cookie from your own browser only works together with that browser's User-Agent. We never bypass paywalls, CAPTCHAs, or logins — only content your cookie already unlocks.</p>
+      ${siteAccessTutorial('royalroad')}
+      ${siteAccessTutorial('ranobes')}
     </div>
   `;
 

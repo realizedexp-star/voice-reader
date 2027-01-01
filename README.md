@@ -32,6 +32,18 @@ Reading position, voice assignments and imported PDF books are kept **in the bro
 
 The home screen has four source modes: Royal Road, Novel Phoenix, Ranobes, and **Upload PDF**. Royal Road and Ranobes put a Cloudflare browser check in front of their pages. When Chrome or Edge is installed on the machine that runs the server, the server opens the blocked page once in a local browser window to clear the check. On Render there is no local browser, so add your own cookie and matching browser User-Agent under Settings → Site access for those two sites. PDF import is local-user initiated, accepts text PDFs up to 16 MB, skips cover/front matter/table-of-contents pages, detects the first substantial chapter, and begins at the first word after that heading. Scanned image-only PDFs need OCR before import; the app never tries to bypass DRM or access controls. Persistent disks are not available on Render's free web services.
 
+### If Royal Road or Ranobes shows a browser check or asks for a login
+
+The app shows this tutorial automatically when that error appears. To add the values by hand:
+
+1. Open the site in Chrome or Edge and go to the story or chapter page. Wait for any browser check to pass.
+2. Press F12 to open the developer tools and click the **Network** tab.
+3. Reload the page with F5. Click the first request in the list (the page itself).
+4. Open **Headers** → **Request Headers**. Copy the whole value of `Cookie` and the whole value of `User-Agent`.
+5. Open **Settings → Site access**. Paste the cookie into the site's cookie field and the User-Agent into the User-Agent field next to it. Use both from the same browser window.
+
+The cookie expires after some time, and the check can come back. If loading fails again, repeat these steps and paste the new values. Never share your cookie with anyone.
+
 Render supplies `PORT` automatically; the server listens on it and binds to `0.0.0.0`. No custom domain is needed—the generated Render URL already uses HTTPS. A custom domain can be added later.
 
 ### Mobile playback and background audio

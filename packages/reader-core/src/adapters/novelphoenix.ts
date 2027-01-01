@@ -69,7 +69,9 @@ export class NovelPhoenixAdapter implements SiteAdapter {
     const page = Number.isFinite(requestedPage) && requestedPage > 0 ? requestedPage : 1;
     const listingUrl = this.chapterListUrl(url);
     const chapters: ChapterListItem[] = [];
-    const rowRe = /<li><a href="([^"]*chapter-(\d+)[^"]*)" title="([^"]*)"[^>]*>([\s\S]*?)<\/a><\/li>/g;
+    // List items carry an optional title attribute; the live layout omits it and
+    // puts the chapter name only in <strong class="chapter-title">.
+    const rowRe = /<li><a href="([^"]*chapter-(\d+)[^"]*)"(?:[^>]*?\stitle="([^"]*)")?[^>]*>([\s\S]*?)<\/a><\/li>/g;
     let m: RegExpExecArray | null;
     while ((m = rowRe.exec(html))) {
       const href = m[1]!;
@@ -91,7 +93,7 @@ export class NovelPhoenixAdapter implements SiteAdapter {
 
     const titleMatch = /<title>([^<]*?)<\/title>/i.exec(html);
     let title: string | null = normalizeWhitespace(
-      (titleMatch?.[1] ?? '')
+      decodeEntities(titleMatch?.[1] ?? '')
         .replace(/\s*Novel Chapters\s*-\s*Novel Phoenix\s*$/i, '')
         .replace(/\s*-\s*Novel Phoenix\s*$/i, '')
     );
@@ -99,8 +101,17 @@ export class NovelPhoenixAdapter implements SiteAdapter {
     const authorMatch = /<span itemprop="author">([^<]*)<\/span>/i.exec(html);
     const author = authorMatch?.[1]?.trim() || null;
 
+    // The pager lists every page link (?page=1 … page=N). Use the highest one so
+    // the last, shorter page does not claim another empty page follows.
+    const pageNums: number[] = [];
+    for (const pm of html.matchAll(/[?&]page=(\d+)/g)) pageNums.push(Number(pm[1]));
+    const lastPage = pageNums.length ? Math.max(...pageNums) : null;
     const hasMore =
-      totalChapters != null ? page * Math.max(1, chapters.length) < totalChapters : /[?&]page=\d+/.test(html);
+      lastPage != null
+        ? page < lastPage
+        : totalChapters != null
+          ? page * Math.max(1, chapters.length) < totalChapters
+          : false;
     const nextPageUrl = hasMore ? `${listingUrl.split('?')[0]}?page=${page + 1}` : null;
 
     return {
@@ -133,11 +144,23 @@ export class NovelPhoenixAdapter implements SiteAdapter {
     const span = /<span class="chapter-title">([\s\S]*?)<\/span>/.exec(html)?.[1];
     const title = normalizeWhitespace(decodeEntities(span ?? '')) || titleTag.trim();
 
-    // Story title: from <title> "Story - Chapter N : Sub - Novel Phoenix",
-    // or the <a> immediately before the chapter-title span.
+    // Story title: the booktitle link, then <title> in either of its formats
+    // ("Story - Chapter N : Sub - Novel Phoenix" or, live now,
+    // "Chapter N - Story - Novel Phoenix"), then the anchor before the title span.
     let storyTitle: string | null = null;
-    const titleMatch = titleTag.match(/^(.+?)\s*-\s*Chapter\s/i);
-    if (titleMatch) storyTitle = titleMatch[1]!.trim();
+    const book = /<a[^>]*class="[^"]*\bbooktitle\b[^"]*"[^>]*>([\s\S]*?)<\/a>/.exec(html);
+    if (book) {
+      const text = normalizeWhitespace(decodeEntities(book[1]!.replace(/<[^>]+>/g, ' ')));
+      if (text) storyTitle = text;
+    }
+    if (!storyTitle) {
+      const titleMatch = titleTag.match(/^(.+?)\s*-\s*Chapter\s/i);
+      if (titleMatch) storyTitle = titleMatch[1]!.trim();
+    }
+    if (!storyTitle) {
+      const lead = titleTag.match(/^Chapter\s+\d+\s+-\s+(.+?)\s+-\s+Novel Phoenix\s*$/i);
+      if (lead) storyTitle = lead[1]!.trim();
+    }
     if (!storyTitle) {
       const anchor = /<a[^>]*>([\s\S]*?)<\/a>\s*<span class="chapter-title">/.exec(html);
       if (anchor) storyTitle = normalizeWhitespace(decodeEntities(anchor[1]!));

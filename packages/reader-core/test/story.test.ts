@@ -84,6 +84,41 @@ test('novelphoenix: extracts story info, chapters, and pagination from the listi
   assert.equal(page2.page, 2);
 });
 
+test('novelphoenix: live listing layout (no title attribute) and pager links', () => {
+  const adapter = new NovelPhoenixAdapter();
+  const listingUrl = 'https://novelphoenix.com/novel/absolute-regression/chapters';
+  // Shape of the live page: <li><a href="...chapter-N"><span class="chapter-no">Ch. N</span>
+  // <strong class="chapter-title">Title</strong><time>…</time></a></li>, max="897",
+  // and page options ?page=1 … ?page=9.
+  const items = Array.from({ length: 100 }, (_, i) => {
+    const n = i + 1;
+    return `<li><a href="/novel/absolute-regression/chapter-${n}"><span class="chapter-no">Ch. ${n}</span><strong class="chapter-title">Title ${n}</strong><time class="chapter-update">2 years ago</time></a></li>`;
+  }).join('');
+  const options = Array.from({ length: 9 }, (_, i) => `<option value="http://novelphoenix.com/novel/absolute-regression/chapters?page=${i + 1}">${i * 100 + 1}-${i * 100 + 100}</option>`).join('');
+  const html = `<title>Absolute Regression Novel Chapters - Novel Phoenix</title><input max="897" placeholder="Enter Chapter No"><select>${options}</select><ul class="chapter-list">${items}</ul>`;
+
+  const story = adapter.extractStory(html, listingUrl);
+  assert.equal(story.title, 'Absolute Regression');
+  assert.equal(story.totalChapters, 897);
+  assert.equal(story.chapters.length, 100);
+  assert.equal(story.chapters[0]!.url, 'https://novelphoenix.com/novel/absolute-regression/chapter-1');
+  assert.equal(story.chapters[0]!.label, 'Chapter 1');
+  assert.equal(story.chapters[0]!.title, 'Title 1');
+  assert.ok(story.hasMore);
+  assert.equal(story.nextPageUrl, 'https://novelphoenix.com/novel/absolute-regression/chapters?page=2');
+
+  const last = adapter.extractStory(html, listingUrl + '?page=9', { page: 9 });
+  assert.equal(last.hasMore, false, 'page 9 of 9 has no next page');
+  assert.equal(last.nextPageUrl, null);
+});
+
+test('novelphoenix: chapter title from the live <title> format', () => {
+  const adapter = new NovelPhoenixAdapter();
+  const html = `<title>Chapter 1  - Absolute Regression - Novel Phoenix</title>`;
+  const chapter = adapter.extractChapter(html, 'https://novelphoenix.com/novel/absolute-regression/chapter-1');
+  assert.equal(chapter.storyTitle, 'Absolute Regression');
+});
+
 test('novelphoenix: chapter and story URLs resolve correctly', () => {
   const adapter = new NovelPhoenixAdapter();
   const chapterUrl = 'https://novelphoenix.com/novel/absolute-regression/chapter-12';
