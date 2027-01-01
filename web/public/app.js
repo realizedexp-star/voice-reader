@@ -424,7 +424,7 @@ function siteAccessTutorial(site) {
   return `<details class="site-help">
     <summary>How to get your cookie and User-Agent for ${label}</summary>
     <ol>
-      <li>Open ${label} in Chrome or Edge and go to the story or chapter page. If a browser check appears, wait for it to pass.</li>
+      <li>Open ${label} in Chrome or Edge and go to the story or chapter page. If a browser check appears, wait for it to pass. If it asks you to click an image or prove you are human, solve it yourself.</li>
       <li>Press <kbd>F12</kbd> to open the developer tools and click the <strong>Network</strong> tab.</li>
       <li>Reload the page with <kbd>F5</kbd>. Click the first request in the list (the page itself).</li>
       <li>Open <strong>Headers</strong> and find <strong>Request Headers</strong>. Copy the whole value of <code>Cookie</code> and the whole value of <code>User-Agent</code>.</li>

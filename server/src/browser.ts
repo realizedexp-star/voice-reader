@@ -16,6 +16,10 @@ import path from 'node:path';
 import { FetchHttpClient, isBrowserChallenge, type HttpClient, type HttpResponse } from '@voice-reader/core';
 
 const CHALLENGE_TITLE = /just a moment|attention required|checking your browser/i;
+// Some sites add an image or "verify you are human" test that a person must
+// answer. The reader never solves those, so stop at once and let the user
+// clear it in their own browser.
+const INTERACTIVE_CHECK = /click on the similar image|if you are human|verify you are human|solve the captcha|enter the characters|hcaptcha|turnstile/i;
 const DEFAULT_TIMEOUT_MS = 25_000;
 
 function candidates(): string[] {
@@ -143,19 +147,20 @@ export async function fetchWithBrowser(
       const probe = await send(
         'Runtime.evaluate',
         {
-          expression: 'JSON.stringify({ title: document.title, ready: document.readyState, href: location.href })',
+          expression: 'JSON.stringify({ title: document.title, ready: document.readyState, href: location.href, text: document.body ? document.body.innerText.slice(0, 500) : "" })',
           returnByValue: true,
         },
         sessionId,
       );
       const raw = (probe.result as { result?: { value?: string } } | undefined)?.result?.value;
       if (!raw) continue;
-      let state: { title?: string; ready?: string; href?: string };
+      let state: { title?: string; ready?: string; href?: string; text?: string };
       try {
-        state = JSON.parse(raw) as { title?: string; ready?: string; href?: string };
+        state = JSON.parse(raw) as { title?: string; ready?: string; href?: string; text?: string };
       } catch {
         continue;
       }
+      if (state.ready === 'complete' && state.text && INTERACTIVE_CHECK.test(state.text)) return null;
       if (state.ready !== 'complete' || !state.title || CHALLENGE_TITLE.test(state.title)) continue;
       if (!/^https?:/i.test(state.href ?? '')) continue;
       // Ask the page itself for its raw server HTML: the DOM has already been

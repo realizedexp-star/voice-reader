@@ -22,6 +22,9 @@ async function retryWithBackoff(
   for (let i = 0; i < attempts; i++) {
     const res = await fn();
     last = res;
+    // A browser check is not a transient outage. Retrying only adds delay and
+    // the answer will be the same; let the browser fallback or error handle it.
+    if (isBrowserChallenge(res.status, res.text, res.headers)) return res;
     const retryable = res.status === 429 || res.status >= 500;
     if (!retryable || i === attempts - 1) return res;
     let delayMs = 400 * 2 ** i + Math.random() * 250;

@@ -217,7 +217,7 @@ export class ReaderEngine {
       const res = await this.http.fetch({ url: normalized, headers: this.siteHeaders(adapter) });
       if (isBrowserChallenge(res.status, res.text, res.headers)) {
         throw new Error(
-          `${adapter.name} put a browser check in front of this chapter and the check did not pass. Open the page once in your own browser, or add your site cookie and matching browser User-Agent in Settings → Site access.`
+          `${adapter.name} put a browser check in front of this chapter and the check did not pass. The site may show an image test that only you can solve. Open the page once in your own browser, solve the check, then add your site cookie and matching browser User-Agent in Settings → Site access.`
         );
       }
       if (res.status === 401 || res.status === 403) {
@@ -299,7 +299,7 @@ export class ReaderEngine {
       const res = await this.http.fetch({ url: listingUrl, headers: this.siteHeaders(adapter) });
       if (isBrowserChallenge(res.status, res.text, res.headers)) {
         throw new Error(
-          `${adapter.name} put a browser check in front of this story page and the check did not pass. Open the page once in your own browser, or add your site cookie and matching browser User-Agent in Settings → Site access.`
+          `${adapter.name} put a browser check in front of this story page and the check did not pass. The site may show an image test that only you can solve. Open the page once in your own browser, solve the check, then add your site cookie and matching browser User-Agent in Settings → Site access.`
         );
       }
       if (res.status === 401 || res.status === 403) {
